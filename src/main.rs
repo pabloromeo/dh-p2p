@@ -293,25 +293,24 @@ async fn run_server_once(
         }
     };
 
-    let handshake = tokio::time::timeout(
+    let handshake = p2p_handshake(
+        socket,
+        serial.clone(),
+        relay,
+        &relays,
         Duration::from_secs(config.handshake_timeout_secs),
-        p2p_handshake(socket, serial.clone(), relay, &relays),
     )
     .await;
 
     let (socket, session, relay_lease) = match handshake {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => {
+        Ok(res) => res,
+        Err(e) => {
             warn!("P2P handshake failed: {}", e);
-            metrics.inc_counter("handshake_fail");
-            return ShutdownReason::Restart;
-        }
-        Err(_) => {
-            warn!(
-                "P2P handshake timed out after {}s",
-                config.handshake_timeout_secs
-            );
-            metrics.inc_counter("handshake_timeout");
+            metrics.inc_counter(if e.kind() == std::io::ErrorKind::TimedOut {
+                "handshake_timeout"
+            } else {
+                "handshake_fail"
+            });
             return ShutdownReason::Restart;
         }
     };

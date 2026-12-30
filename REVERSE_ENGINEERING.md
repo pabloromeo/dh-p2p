@@ -341,13 +341,7 @@ The following PCAP-derived behaviors have been promoted from local experiment fl
 
 Confirmed from local logs: some `/online/relay` responses return a relay server that never answers `/relay/agent`. Before the fast-timeout change, that dead candidate consumed the full outer 15 second handshake timeout before the process retried and discovered a different relay.
 
-Implemented local behavior:
-
-- `/relay/agent` connect/send/read has a 2 second per-step timeout.
-- `/relay/start/{token}` connect/send/read has a 2 second per-step timeout.
-- On timeout, the existing outer server loop restarts the handshake and can discover a different relay candidate.
-
-Open: if this proves useful, consider retrying relay discovery inside one `p2p_handshake` call instead of relying on the outer restart/backoff loop.
+Such a relay now fails at the 10 second limit of the `/relay/agent` request, and the outer server loop restarts the handshake and can discover a different relay candidate.
 
 ## Device Auth Findings
 
@@ -410,7 +404,17 @@ long wait:        10 seconds
 
 Likely: the SDK does not immediately abandon the relay flow on the first auth-related response. It retries after updating server time offset.
 
-Current Rust behavior has a fixed retry loop for relay channel confirmation and a `500ms` wait, but does not implement server-time offset updates or auth retries.
+Confirmed live: a `Created` time one hour off is answered with `401` and one 10 minutes off is accepted. Every response, including the `401`, carries the server time in its `Date` header. `src/transport/handshake.rs` takes the clock offset from there and repeats the request, up to 3 times.
+
+### Request Numbers (`CSeq`)
+
+Confirmed from `CP2PSDKChannelClient::generateRequest` and `HttpQuery`: the SDK numbers each request with `GetRandomInt()`, keeps that number when it repeats the request, and matches responses by it.
+
+Confirmed live: a `/device/{serial}/relay-channel` request that reuses the number of an earlier one is not answered. The number was still ignored after 10 seconds and accepted again after 20, including from another local port and through another relay allocation. Not known: whether the device or the server ignores it.
+
+This project used to count from 1 on every connection, so a quick reconnect repeated the numbers of the previous one. Back-to-back starts then needed 1, 2 and 3 attempts and failed on the fourth, in rotation; with random numbers all 12 starts connected on the first attempt in about 0.6 seconds.
+
+Earlier experiments in this file that compared quick restarts were affected by this and should not be relied on: the 2 second relay-channel wait, sending a single relay-channel request, sleeping after unbind, and receiving on an unconnected socket.
 
 ### Native Relay Retry State Machine
 
@@ -453,7 +457,7 @@ Per-stage retry behavior:
 - While the counter is not exhausted, the SDK retries the current relevant stage rather than immediately failing.
 - When the counter exceeds the limit, the state machine transitions to an error state.
 
-Current implementation delta: `src/transport/handshake.rs` now implements the SDK-derived retry timing for relay setup without fully rewriting the Rust handshake into a heartbeat state machine. `/online/relay`, `/relay/agent`, `/relay/start/{token}`, and relay-channel confirmation use a `500ms` initial wait, doubling wait windows, a `10s` per-stage cap, and up to `3` retries for `401` responses. This keeps the existing linear Rust flow but matches the SDK's observed retry/backoff behavior much more closely.
+Current implementation: every request in `src/transport/handshake.rs` goes through `request`, which waits `500ms`, doubles the wait on each repeat, gives up after `10s`, ignores `1xx` and responses to other requests, and retries `401` up to `3` times. The limit is per request rather than for the whole setup; `handshake_timeout_secs` (15s) bounds the total. The PTCP Sync is also repeated until it is answered.
 
 ### Native Relay Shutdown
 
@@ -474,17 +478,11 @@ Important details:
 
 Current implementation status: `src/transport/handshake.rs` now stores the original relay server address in `RelayLease` and sends `/relay/unbind/{token}` to that relay server during best-effort shutdown. Previous local behavior sent `/relay/stop/{token}` to the relay agent, which does not match the native SDK and may explain stale relay allocations after local restarts.
 
-Runtime observation: after rapid Ctrl-C/restart cycles, `/relay/unbind/{token}` returns `200 OK`, but the next relay-channel confirmation may require additional retry attempts. Waiting roughly 10 seconds before starting the app again allowed one run to connect on the first relay-channel attempt, but later tests showed that a post-unbind sleep does not fix the accumulating retry pattern. The local implementation no longer sleeps after unbind; the remaining issue is likely a missing protocol-level teardown step before relay release.
-
-Implementation correction: relay-mode shutdown now sends `/relay/unbind/{token}` from the existing relay/PTCP UDP socket instead of creating a new UDP socket. This preserves the same local source port and NAT mapping used for `/relay/agent`, `/relay/start`, relay-channel confirmation, and PTCP. The native SDK appears to send teardown through its existing channel client object, so a successful `200 OK` from a new source port may not be enough to clear the device/agent-side relay channel state promptly.
-
-Follow-up observation: rapid restarts can show an accumulating number of missed relay-channel confirmations. A local experiment changed relay-channel setup to send only one `/device/{serial}/relay-channel` request per relay allocation and then fail fast. Result: worse local startup behavior; the app repeatedly failed to connect and supervisor backoff grew. Reverted to in-stage relay-channel retries, which at least allows later confirmations to connect.
+Relay-mode shutdown sends `/relay/unbind/{token}` from the existing relay/PTCP UDP socket, like the SDK. A handshake that fails or times out after a relay was allocated releases it the same way.
 
 Shutdown investigation update: native proxy/PTCP teardown has explicit per-stream control messages (`sendPause`, `sendAck`, and state ACKs), while relay unbind is issued from the relay lifecycle path rather than the relay object's destructor. In the Rust implementation, the data-plane writer was able to exit as soon as the shutdown watch changed, before `main.rs` enqueued best-effort `DISC` frames for active realms. That did not explain idle restarts with zero active realms, but it was a real mismatch for shutdowns while VLC/RTSP clients are active. The writer now drains `PTCPEvent` messages until the channel closes so queued `DISC` frames are sent before relay release.
 
-Runtime correction: one local tree still initialized relay-channel confirmation with the generic setup wait (`500ms`), causing duplicate `/device/{serial}/relay-channel` requests when the agent confirmation arrived slightly after 500ms. The relay-channel stage now starts at `2s` and backs off within the 10s cap. This does not solve the rapid-restart accumulation, but it avoids the worse behavior caused by failing every relay allocation after a single missed confirmation.
-
-Rejected hypothesis: using one connected UDP socket while switching between the main server and relay agent might drop cross-peer packets at the OS level. A local experiment disconnected the UDP socket after sending `/device/{serial}/relay-channel` and waited for the confirmation without peer filtering. Result: worse; relay-channel confirmation timed out completely. Reverted to the connected-agent receive path.
+The missed relay-channel confirmations after rapid restarts were caused by repeated request numbers, see "Request Numbers" above. The confirmation is sent by the relay agent although the request goes to the main server, so the relay socket stays unconnected until the PTCP session starts.
 
 ### Native PTCP Keepalive Timing
 
@@ -503,13 +501,13 @@ Mitigation update: after homelab logs showed the relay path returning `ECONNREFU
 
 SDK proxy keepalive experiment: `CProxyChannelClient::longTimeTaskDeal` appears to call `CProxyChannel::sendKeepAlive` every five one-second ticks. The current experiment therefore sends the same `0x13` PTCP heartbeat body every 5 seconds while keeping a 10-second watchdog via `--heartbeat-interval-secs 5 --heartbeat-missed-limit 2 --heartbeat-timeout-grace-secs 0`. The intent is to test the SDK proxy-channel cadence without changing DevAuth or the existing lower PTCP packet format.
 
-Open: no static `1800s` or `1,800,000ms` relay lifetime constant was found in the native library, and no obvious relay-renew endpoint was found beyond `/online/relay`, `/relay/agent`, `/relay/start`, relay-channel setup, and `/relay/unbind`. The 30-minute `ECONNREFUSED` issue may therefore be server-side relay allocation expiry or a subtler PTCP/accounting mismatch rather than a clearly named SDK renewal call.
+Open: no static `1800s` or `1,800,000ms` relay lifetime constant was found in the native library, and no obvious relay-renew endpoint was found beyond `/online/relay`, `/relay/agent`, `/relay/start`, relay-channel setup, and `/relay/unbind`. The 30-minute `ECONNREFUSED` is most likely the relay ending the allocation: `/relay/start` answers `Time=30`, which matches the observed lifetime if it is in minutes. The SDK does not read that field. It avoids the limit by moving to a direct connection when it can.
 
 ### SDK Flow Parity Audit
 
 Confirmed matching behavior between the SDK and this Rust implementation:
 
-- Relay setup follows the same broad order: bootstrap discovery, device probe, p2p-channel request, relay agent/start, relay-channel setup, then PTCP sync.
+- Relay setup follows the same broad order: bootstrap discovery, device probe, relay agent/start, channel request, then PTCP sync. The SDK sends either p2p-channel or relay-channel, depending on the device version. This project sends both, although relay mode also reached PTCP sync live without p2p-channel.
 - Relay setup retry behavior now uses the SDK-style retry cap and bounded setup timeout.
 - Relay cleanup targets `/relay/unbind/{token}`.
 - The PTCP heartbeat payload is the SDK-style 12-byte `0x13` body.
@@ -591,7 +589,7 @@ These are the main known differences between the SDK and `src/transport/handshak
 - Implemented: switch DHGET/DHPOST to NFGET/NFPOST.
 - Implemented: add captured SDK headers (`X-Version`, `X-TSVersion`, `x-pcs-request-id`, `X-ToUType`).
 - Implemented locally: match SDK retry limits for relay setup (`3` auth retries, `500ms` initial wait with backoff, `10s` per-stage cap).
-- Add server-time-offset tracking based on `401` responses.
+- Implemented: server-time-offset tracking based on `401` responses.
 
 ### Auth-Dependent Candidates
 

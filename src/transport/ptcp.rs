@@ -37,11 +37,13 @@ pub enum PTCPEvent {
     Data(u32, Vec<u8>),
 }
 
+#[derive(Clone)]
 pub struct PTCPPayload {
     pub realm: u32,
     pub data: Vec<u8>,
 }
 
+#[derive(Clone)]
 pub enum PTCPBody {
     Sync,
     Command(Vec<u8>),
@@ -68,6 +70,7 @@ struct PTCPHeader {
     nack: Vec<(u16, u16)>,
 }
 
+#[derive(Clone)]
 pub struct PTCPPacket {
     header: PTCPHeader,
     /// Sequence space used by the body, as seen on the wire.

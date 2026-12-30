@@ -1,28 +1,29 @@
-use async_trait::async_trait;
 use base64::Engine;
 use log::{debug, error, info, trace, warn};
+use rand::Rng;
 use sha1::Digest;
 use std::{
     collections::{BTreeMap, HashMap},
-    future::Future,
     io,
-    net::SocketAddrV4,
+    net::{SocketAddr, SocketAddrV4},
+    sync::atomic::{AtomicI64, Ordering},
     time::Instant,
 };
 use tokio::{net::UdpSocket, time};
 use xml::reader::{EventReader, XmlEvent};
 
-use super::ptcp::{PTCPBody, PTCPPacket, PTCPSession, PTCP};
+use super::ptcp::{PTCPBody, PTCPPacket, PTCPReadError, PTCPSession, PTCP};
 use super::relay_history::RelayHistory;
 use crate::shutdown::ShutdownReason;
 
 static MAIN_SERVER: &str = "www.easy4ipcloud.com:8800";
 const RELAY_STOP_TIMEOUT: time::Duration = time::Duration::from_secs(2);
-const RELAY_SETUP_STEP_TIMEOUT: time::Duration = time::Duration::from_secs(2);
-const RELAY_SETUP_INITIAL_WAIT: time::Duration = time::Duration::from_millis(500);
-const RELAY_CHANNEL_INITIAL_WAIT: time::Duration = time::Duration::from_secs(2);
-const RELAY_SETUP_TOTAL_TIMEOUT: time::Duration = time::Duration::from_secs(10);
-const RELAY_AUTH_RETRY_LIMIT: u8 = 3;
+/// Wait before a request is sent again. Doubles on every attempt, like the SDK.
+const REQUEST_INITIAL_WAIT: time::Duration = time::Duration::from_millis(500);
+const REQUEST_TIMEOUT: time::Duration = time::Duration::from_secs(10);
+const AUTH_RETRY_LIMIT: u8 = 3;
+const SYNC_INITIAL_WAIT: time::Duration = time::Duration::from_millis(250);
+const SYNC_MAX_WAIT: time::Duration = time::Duration::from_secs(1);
 /// How often to ask for a relay that did not fail recently before settling for one that did.
 const MAX_RELAY_REQUESTS: usize = 5;
 const RELAY_REQUEST_INTERVAL: time::Duration = time::Duration::from_millis(200);
@@ -33,6 +34,10 @@ const SDK_TRANS_TYPE: &str = "1";
 
 static USERNAME: &str = "cba1b29e32cb17aa46b8ff9e73c7f40b";
 static USERKEY: &str = "996103384cdf19179e19243e959bbf8b";
+
+/// Server clock minus ours, in seconds. Learned from the `Date` of a 401, because requests
+/// signed with a time too far off are rejected.
+static CLOCK_OFFSET_SECS: AtomicI64 = AtomicI64::new(0);
 
 #[derive(Clone, Debug)]
 pub struct RelayLease {
@@ -119,140 +124,164 @@ fn invalid_data(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-async fn relay_setup_timeout<T, F>(action: impl Into<String>, future: F) -> io::Result<T>
-where
-    F: Future<Output = io::Result<T>>,
-{
-    let action = action.into();
-    time::timeout(RELAY_SETUP_STEP_TIMEOUT, future)
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "timed out {} after {}s",
-                    action,
-                    RELAY_SETUP_STEP_TIMEOUT.as_secs()
-                ),
-            )
-        })?
+async fn resolve(addr: &str) -> io::Result<SocketAddr> {
+    tokio::net::lookup_host(addr)
+        .await?
+        .find(SocketAddr::is_ipv4)
+        .ok_or_else(|| invalid_data(format!("no IPv4 address for '{}'", addr)))
 }
 
-fn next_relay_wait(wait: time::Duration) -> time::Duration {
-    wait.checked_mul(2)
-        .unwrap_or(RELAY_SETUP_TOTAL_TIMEOUT)
-        .min(RELAY_SETUP_TOTAL_TIMEOUT)
+fn server_now() -> chrono::DateTime<chrono::Utc> {
+    chrono::Utc::now() + chrono::Duration::seconds(CLOCK_OFFSET_SECS.load(Ordering::Relaxed))
 }
 
-async fn sdk_relay_request(
+fn learn_server_clock(res: &DHResponse) {
+    let Some(date) = res
+        .header("Date")
+        .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
+    else {
+        return;
+    };
+    let offset = date.timestamp() - chrono::Utc::now().timestamp();
+    if CLOCK_OFFSET_SECS.swap(offset, Ordering::Relaxed) != offset {
+        warn!("Clock differs from the server's by {}s, correcting", offset);
+    }
+}
+
+/// Send a request until its response arrives.
+///
+/// The request number is random and kept across attempts. The device ignores numbers it has
+/// seen in the last 10 to 20 seconds, so counting from 1 on every connection made quick
+/// reconnects fail. Responses are matched by that number and may come from another address:
+/// `relay-channel` is sent to the main server and answered by the relay agent.
+async fn request(
     socket: &UdpSocket,
-    connect_addr: Option<&str>,
+    to: SocketAddr,
     path: &str,
-    body: Option<&str>,
-    cseq: &mut u32,
     stage: &str,
+    limit: time::Duration,
+    body: impl Fn() -> Option<String>,
 ) -> io::Result<DHResponse> {
-    let started = Instant::now();
-    let mut wait = RELAY_SETUP_INITIAL_WAIT;
+    let deadline = time::Instant::now() + limit;
+    let cseq = rand::thread_rng().gen_range(1..=i32::MAX as u32);
+    let mut wait = REQUEST_INITIAL_WAIT;
     let mut attempt = 0u32;
     let mut auth_failures = 0u8;
 
-    loop {
+    'send: loop {
         attempt += 1;
-        if started.elapsed() >= RELAY_SETUP_TOTAL_TIMEOUT {
+        let packet = build_request(path, body().as_deref(), cseq);
+        debug!(">>> {} {} (attempt {})", to, stage, attempt);
+        trace!("{}", packet);
+        match socket.send_to(packet.as_bytes(), to).await {
+            // Reported for an earlier packet, so this one may still get through.
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {}
+            sent => {
+                sent?;
+            }
+        }
+
+        let resend_at = (time::Instant::now() + wait).min(deadline);
+        while let Ok(received) = time::timeout_at(resend_at, read_response(socket)).await {
+            let (res, from) = match received {
+                Ok(received) => received,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::InvalidData | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    debug!("Ignoring while waiting for {}: {}", stage, e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if res.header("CSeq").and_then(|v| v.parse().ok()) != Some(cseq) {
+                debug!("Ignoring a response to an earlier request from {}", from);
+                continue;
+            }
+            debug!("<<< {} {} {} {}", from, stage, res.code, res.status);
+            match res.code {
+                100..=199 => continue,
+                200..=299 => return Ok(res),
+                401 if auth_failures < AUTH_RETRY_LIMIT => {
+                    auth_failures += 1;
+                    warn!(
+                        "{} got 401 Unauthorized; retrying ({}/{})",
+                        stage, auth_failures, AUTH_RETRY_LIMIT
+                    );
+                    learn_server_clock(&res);
+                    continue 'send;
+                }
+                code => {
+                    let kind = match code {
+                        401 | 403 => io::ErrorKind::PermissionDenied,
+                        _ => io::ErrorKind::InvalidData,
+                    };
+                    return Err(io::Error::new(
+                        kind,
+                        format!("{} error response: {} ({})", stage, res.status, code),
+                    ));
+                }
+            }
+        }
+
+        if time::Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
-                    "{} timed out after {}s",
+                    "{} got no response within {}s ({} attempts)",
                     stage,
-                    RELAY_SETUP_TOTAL_TIMEOUT.as_secs()
+                    limit.as_secs(),
+                    attempt
                 ),
             ));
         }
-
-        if let Some(addr) = connect_addr {
-            relay_setup_timeout(
-                format!("connecting to {} for {}", addr, stage),
-                socket.connect(addr),
-            )
-            .await?;
-        }
-
-        relay_setup_timeout(
-            format!("sending {} ({})", path, stage),
-            socket.dh_request(path, body, cseq),
-        )
-        .await?;
-
-        let remaining = RELAY_SETUP_TOTAL_TIMEOUT.saturating_sub(started.elapsed());
-        let read_wait = wait.min(remaining);
-        debug!(
-            "{} waiting for response (attempt {}, wait_ms={}, elapsed_ms={})",
+        warn!(
+            "{} got no response within {}ms, sending it again",
             stage,
-            attempt,
-            read_wait.as_millis(),
-            started.elapsed().as_millis()
+            wait.as_millis()
         );
+        wait *= 2;
+    }
+}
 
-        match time::timeout(read_wait, socket.dh_read_raw()).await {
-            Ok(Ok(res)) if res.code < 300 => {
-                debug!(
-                    "{} succeeded (attempt {}, code={}, status={}, body_keys={})",
-                    stage,
-                    attempt,
-                    res.code,
-                    res.status,
-                    body_keys(&res)
-                );
-                return Ok(res);
-            }
-            Ok(Ok(res)) if res.code == 401 => {
-                auth_failures += 1;
-                if auth_failures > RELAY_AUTH_RETRY_LIMIT {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!(
-                            "{} failed authentication after {} retries",
-                            stage, RELAY_AUTH_RETRY_LIMIT
-                        ),
-                    ));
+/// Open the PTCP session, repeating the Sync until the peer answers it.
+async fn open_ptcp(socket: &UdpSocket, session: &mut PTCPSession) -> io::Result<()> {
+    let deadline = time::Instant::now() + REQUEST_TIMEOUT;
+    let sync = session.send(PTCPBody::Sync);
+    let mut wait = SYNC_INITIAL_WAIT;
+
+    while time::Instant::now() < deadline {
+        socket.ptcp_request(sync.clone()).await?;
+        let resend_at = (time::Instant::now() + wait).min(deadline);
+        while let Ok(received) = time::timeout_at(resend_at, socket.ptcp_read()).await {
+            match received {
+                Ok(packet) if matches!(packet.body, PTCPBody::Sync) => {
+                    session.recv(packet);
+                    return Ok(());
                 }
-                warn!(
-                    "{} got 401 Unauthorized; retrying auth-sensitive request ({}/{})",
-                    stage, auth_failures, RELAY_AUTH_RETRY_LIMIT
-                );
-                wait = next_relay_wait(wait);
-            }
-            Ok(Ok(res)) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{} error response: {} ({})", stage, res.status, res.code),
-                ));
-            }
-            Ok(Err(e)) => {
-                warn!(
-                    "{} response was invalid on attempt {}; retrying if time remains: {}",
-                    stage, attempt, e
-                );
-                wait = next_relay_wait(wait);
-            }
-            Err(_) => {
-                warn!(
-                    "{} timed out waiting for response on attempt {} after {}ms",
-                    stage,
-                    attempt,
-                    read_wait.as_millis()
-                );
-                wait = next_relay_wait(wait);
+                Ok(packet) => debug!("Ignoring {:?} while opening PTCP", packet.body),
+                // A repeated response to the last request can still be queued.
+                Err(PTCPReadError::Malformed(e)) => debug!("Ignoring while opening PTCP: {}", e),
+                Err(PTCPReadError::Io(e)) => return Err(e),
             }
         }
+        wait = (wait * 2).min(SYNC_MAX_WAIT);
     }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "PTCP Sync got no response within {}s",
+            REQUEST_TIMEOUT.as_secs()
+        ),
+    ))
 }
 
 fn peer_addr_display(socket: &UdpSocket) -> String {
     socket
         .peer_addr()
-        .map(|p| p.to_string())
+        .map(|addr| addr.to_string())
         .unwrap_or_else(|_| "<unconnected>".to_string())
 }
 
@@ -307,7 +336,7 @@ fn relay_channel_nonce() -> String {
 }
 
 fn relay_channel_create_date() -> String {
-    chrono::Utc::now().timestamp().to_string()
+    server_now().timestamp().to_string()
 }
 
 fn pcs_request_id() -> String {
@@ -366,18 +395,17 @@ async fn read_non_empty_packet(
 
 async fn discover_bootstrap(
     socket: &UdpSocket,
+    main_server: SocketAddr,
     serial: &str,
-    cseq: &mut u32,
     relays: &RelayHistory,
-) -> io::Result<(String, String)> {
-    socket.dh_request("/probe/p2psrv", None, cseq).await?;
-    socket.dh_read().await?;
+) -> io::Result<(SocketAddr, String)> {
+    let get = |path: String, stage: &'static str| async move {
+        request(socket, main_server, &path, stage, REQUEST_TIMEOUT, || None).await
+    };
+    get("/probe/p2psrv".to_string(), "server probe").await?;
 
-    socket
-        .dh_request(format!("/online/p2psrv/{}", serial).as_ref(), None, cseq)
-        .await?;
-    let p2psrv_res = socket.dh_read().await?;
-    let p2psrv = response_body_field(&p2psrv_res, "body/US")?.to_string();
+    let p2psrv_res = get(format!("/online/p2psrv/{}", serial), "online p2psrv").await?;
+    let p2psrv = response_body_field(&p2psrv_res, "body/US")?;
     info!(
         "P2P bootstrap resolved server for serial {}: p2psrv={} (code={}, status={}, body_keys={})",
         serial,
@@ -386,11 +414,11 @@ async fn discover_bootstrap(
         p2psrv_res.status,
         body_keys(&p2psrv_res)
     );
+    let p2psrv = resolve(p2psrv).await?;
 
     let mut rejected = Vec::new();
     loop {
-        let relay_res =
-            sdk_relay_request(socket, None, "/online/relay", None, cseq, "online relay").await?;
+        let relay_res = get("/online/relay".to_string(), "online relay").await?;
         let relay = response_body_field(&relay_res, "body/Address")?.to_string();
         info!(
             "P2P bootstrap resolved relay for serial {}: relay={} (code={}, status={}, body_keys={})",
@@ -415,57 +443,53 @@ async fn discover_bootstrap(
     }
 }
 
-async fn probe_device(socket2: &UdpSocket, serial: &str, cseq: &mut u32) -> io::Result<()> {
-    socket2
-        .dh_request(format!("/probe/device/{}", serial).as_ref(), None, cseq)
-        .await?;
-    socket2.dh_read().await?;
-    Ok(())
-}
-
 async fn request_p2p_channel(
     socket: &UdpSocket,
+    main_server: SocketAddr,
     serial: &str,
     cid: &[u8; 8],
-    cseq: &mut u32,
-) -> io::Result<()> {
-    let local_addr = socket.local_addr()?.to_string();
+) -> io::Result<DHResponse> {
+    let local_addr = socket.local_addr()?;
     let body = xml_body(&[
         ("Identify", format_client_id(cid)),
         ("IpEncrpt", "true".to_string()),
-        (
-            "LocalAddr",
-            format!("127.0.0.1:{}", socket.local_addr()?.port()),
-        ),
-        ("PubAddr", local_addr),
+        ("LocalAddr", format!("127.0.0.1:{}", local_addr.port())),
+        ("PubAddr", local_addr.to_string()),
         ("version", "5.0.0".to_string()),
     ]);
     debug!("P2P channel request body_keys=Identify,IpEncrpt,LocalAddr,PubAddr,version");
-    socket
-        .dh_request(
-            format!("/device/{}/p2p-channel", serial).as_ref(),
-            Some(body.as_ref()),
-            cseq,
-        )
-        .await
+    let res = request(
+        socket,
+        main_server,
+        &format!("/device/{}/p2p-channel", serial),
+        "p2p channel",
+        REQUEST_TIMEOUT,
+        || Some(body.clone()),
+    )
+    .await;
+    if matches!(&res, Err(e) if e.kind() == io::ErrorKind::PermissionDenied) {
+        error!("Device requires authentication when creating P2P channel.");
+        error!("Authentication is not supported at this time.");
+    }
+    res
 }
 
+/// Allocate and start a relay agent. The lease is stored as soon as it exists, so that the
+/// caller can release it whatever happens next.
 async fn setup_relay_agent(
-    socket2: &UdpSocket,
+    socket: &UdpSocket,
     relay: &str,
     serial: &str,
-    cseq: &mut u32,
-) -> io::Result<(String, String)> {
-    debug!("Requesting relay agent...");
+    lease: &mut Option<RelayLease>,
+) -> io::Result<SocketAddr> {
     let agent_body = xml_body(&[("Dev", serial.to_string())]);
-    debug!("Relay agent request body_keys=Dev");
-    let data = sdk_relay_request(
-        socket2,
-        Some(relay),
+    let data = request(
+        socket,
+        resolve(relay).await?,
         "/relay/agent",
-        Some(agent_body.as_ref()),
-        cseq,
         "relay agent",
+        REQUEST_TIMEOUT,
+        || Some(agent_body.clone()),
     )
     .await?;
     let token = response_body_field(&data, "body/Token")?.to_string();
@@ -479,27 +503,21 @@ async fn setup_relay_agent(
         data.status,
         body_keys(&data)
     );
+    *lease = Some(RelayLease {
+        token: token.clone(),
+        relay: relay.to_string(),
+        agent: agent.clone(),
+    });
 
-    debug!(
-        "Starting relay via agent {} (token_len={}, local_addr={})",
+    let agent = resolve(&agent).await?;
+    let start_body = xml_body(&[("Client", ":0".to_string()), ("Dev", serial.to_string())]);
+    let start_res = request(
+        socket,
         agent,
-        token.len(),
-        socket2
-            .local_addr()
-            .map(|addr| addr.to_string())
-            .unwrap_or_else(|_| "<unknown>".to_string())
-    );
-    let client = ":0".to_string();
-    let start_body = xml_body(&[("Client", client), ("Dev", serial.to_string())]);
-    let start_path = format!("/relay/start/{}", token);
-    debug!("Relay start request body_keys=Client,Dev");
-    let start_res = sdk_relay_request(
-        socket2,
-        Some(&agent),
-        start_path.as_ref(),
-        Some(start_body.as_ref()),
-        cseq,
+        &format!("/relay/start/{}", token),
         "relay start",
+        REQUEST_TIMEOUT,
+        || Some(start_body.clone()),
     )
     .await?;
     info!(
@@ -510,156 +528,40 @@ async fn setup_relay_agent(
         start_res.status,
         body_keys(&start_res)
     );
-    Ok((token, agent))
-}
-
-async fn wait_device_channel_response(socket: &UdpSocket) -> io::Result<DHResponse> {
-    debug!("Waiting for device channel response...");
-    let mut res = socket.dh_read_raw().await?;
-    if res.code == 100 {
-        debug!("Got 100 Continue, waiting for final response...");
-        res = socket.dh_read_raw().await?;
-    }
-    if res.code >= 400 {
-        if res.code == 403 {
-            error!("Device requires authentication when creating P2P channel.");
-            error!("Authentication is not supported at this time.");
-        }
-        return Err(io::Error::new(io::ErrorKind::Other, res.status));
-    }
-    debug!("Got device info (code {})", res.code);
-    Ok(res)
+    Ok(agent)
 }
 
 async fn establish_relay_channel(
-    socket2: &UdpSocket,
+    socket: &UdpSocket,
+    main_server: SocketAddr,
     serial: &str,
-    agent: &str,
-    cseq: &mut u32,
+    agent: SocketAddr,
 ) -> io::Result<()> {
-    let started = Instant::now();
-    let mut wait = RELAY_CHANNEL_INITIAL_WAIT;
-    let mut attempt = 0u32;
-    let mut auth_failures = 0u8;
-
-    loop {
-        attempt += 1;
-        debug!(
-            "Setting up relay channel (attempt {}, wait_ms={}, elapsed_ms={})...",
-            attempt,
-            wait.as_millis(),
-            started.elapsed().as_millis()
-        );
-        if started.elapsed() >= RELAY_SETUP_TOTAL_TIMEOUT {
-            error!(
-                "Failed to confirm relay channel after {} attempts over {}s",
-                attempt.saturating_sub(1),
-                RELAY_SETUP_TOTAL_TIMEOUT.as_secs()
-            );
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Relay channel confirmation timed out",
-            ));
-        }
-
-        relay_setup_timeout(
-            format!(
-                "connecting to main server for relay channel {}",
-                MAIN_SERVER
-            ),
-            socket2.connect(MAIN_SERVER),
-        )
-        .await?;
-        let mut relay_channel_fields = vec![
-            ("CreateDate", relay_channel_create_date()),
-            ("Nonce", relay_channel_nonce()),
-            ("agentAddr", agent.to_string()),
-        ];
-        relay_channel_fields.push(("TransType", SDK_TRANS_TYPE.to_string()));
-        let relay_channel_body = xml_body(&relay_channel_fields);
-        debug!("Relay channel request body_keys=CreateDate,Nonce,TransType,agentAddr");
-        relay_setup_timeout(
-            "sending relay channel request",
-            socket2.dh_request(
-                format!("/device/{}/relay-channel", serial).as_ref(),
-                Some(relay_channel_body.as_ref()),
-                cseq,
-            ),
-        )
-        .await?;
-
-        relay_setup_timeout(
-            format!(
-                "connecting to relay agent {} for channel confirmation",
-                agent
-            ),
-            socket2.connect(agent),
-        )
-        .await?;
-        debug!(
-            "Waiting for relay channel confirmation from agent {} (attempt {})",
-            agent, attempt
-        );
-
-        let remaining = RELAY_SETUP_TOTAL_TIMEOUT.saturating_sub(started.elapsed());
-        let read_wait = wait.min(remaining);
-        match time::timeout(read_wait, socket2.dh_read_raw()).await {
-            Ok(Ok(res)) => {
-                if res.code == 401 {
-                    auth_failures += 1;
-                    if auth_failures > RELAY_AUTH_RETRY_LIMIT {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            format!(
-                                "relay channel failed authentication after {} retries",
-                                RELAY_AUTH_RETRY_LIMIT
-                            ),
-                        ));
-                    }
-                    warn!(
-                        "Relay channel got 401 Unauthorized; retrying auth-sensitive request ({}/{})",
-                        auth_failures, RELAY_AUTH_RETRY_LIMIT
-                    );
-                    wait = next_relay_wait(wait);
-                    continue;
-                }
-                if res.code >= 300 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!(
-                            "Relay channel error response: {} ({})",
-                            res.status, res.code
-                        ),
-                    ));
-                }
-                info!(
-                    "Relay channel ready for serial {} via agent {} (attempt {}, code={}, status={}, body_keys={})",
-                    serial,
-                    agent,
-                    attempt,
-                    res.code,
-                    res.status,
-                    body_keys(&res)
-                );
-                return Ok(());
-            }
-            Ok(Err(e)) => {
-                warn!(
-                    "Relay channel setup response was invalid (attempt {}): {}",
-                    attempt, e
-                );
-                wait = next_relay_wait(wait);
-            }
-            Err(_) => {
-                debug!(
-                    "Timed out waiting for relay channel confirmation (attempt {}, wait_ms={})",
-                    attempt,
-                    read_wait.as_millis()
-                );
-                wait = next_relay_wait(wait);
-            }
-        }
-    }
+    let res = request(
+        socket,
+        main_server,
+        &format!("/device/{}/relay-channel", serial),
+        "relay channel",
+        REQUEST_TIMEOUT,
+        || {
+            Some(xml_body(&[
+                ("CreateDate", relay_channel_create_date()),
+                ("Nonce", relay_channel_nonce()),
+                ("TransType", SDK_TRANS_TYPE.to_string()),
+                ("agentAddr", agent.to_string()),
+            ]))
+        },
+    )
+    .await?;
+    info!(
+        "Relay channel ready for serial {} via agent {} (code={}, status={}, body_keys={})",
+        serial,
+        agent,
+        res.code,
+        res.status,
+        body_keys(&res)
+    );
+    Ok(())
 }
 
 async fn release_relay_session(token: &str, relay: &str) -> io::Result<()> {
@@ -673,47 +575,38 @@ async fn release_relay_session_on_socket(
     relay: &str,
     reason: ShutdownReason,
 ) -> io::Result<()> {
-    let mut cseq = 0;
-    time::timeout(RELAY_STOP_TIMEOUT, socket.connect(relay))
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "timed out connecting to relay server",
-            )
-        })??;
-    time::timeout(
+    let relay = resolve(relay).await?;
+    // The socket may still be connected to the agent.
+    socket.connect(relay).await?;
+    let path = format!("/relay/unbind/{}", token);
+    match request(
+        socket,
+        relay,
+        &path,
+        "relay unbind",
         RELAY_STOP_TIMEOUT,
-        socket.dh_request(format!("/relay/unbind/{}", token).as_ref(), None, &mut cseq),
+        || None,
     )
     .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out sending /relay/unbind"))??;
-    // Best-effort cleanup: the SDK sends unbind asynchronously, so a missing
-    // UDP acknowledgement should not fail shutdown.
-    match time::timeout(RELAY_STOP_TIMEOUT, socket.dh_read()).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => {
-            if reason.is_ptcp_send_refused() && e.to_string().contains("403") {
-                info!(
-                    "relay unbind returned 403 after PTCP ECONNREFUSED; treating as expired lease cleanup noise"
-                );
-            } else {
-                warn!(
-                    "relay unbind returned error response during {:?}, continuing anyway: {}",
-                    reason, e
-                );
-            }
-        }
-        Err(_) => {
+    {
+        Ok(_) => {}
+        // Best-effort cleanup: the SDK does not wait for this response either.
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
             debug!("relay unbind returned no response before timeout; continuing");
+        }
+        Err(e) if reason.is_ptcp_send_refused() && e.kind() == io::ErrorKind::PermissionDenied => {
+            info!(
+                "relay unbind returned 403 after PTCP ECONNREFUSED; treating as expired lease cleanup noise"
+            );
+        }
+        Err(e) => {
+            warn!(
+                "relay unbind returned error response during {:?}, continuing anyway: {}",
+                reason, e
+            );
         }
     }
     Ok(())
-}
-
-async fn release_relay_then_err<T>(lease: RelayLease, err: io::Error) -> io::Result<T> {
-    lease.release().await;
-    Err(err)
 }
 
 async fn negotiate_relay_sign(
@@ -838,11 +731,7 @@ async fn perform_direct_handshake(
     }
 
     let mut session = PTCPSession::new();
-    socket.ptcp_request(session.send(PTCPBody::Sync)).await?;
-    let mut res = session.recv(socket.ptcp_read().await?);
-    if !matches!(res.body, PTCPBody::Sync) {
-        return Err(invalid_data("invalid direct sync response body"));
-    }
+    open_ptcp(socket, &mut session).await?;
 
     socket
         .ptcp_request(
@@ -856,7 +745,7 @@ async fn perform_direct_handshake(
         )
         .await?;
 
-    res = read_non_empty_packet(socket, &mut session).await?;
+    let mut res = read_non_empty_packet(socket, &mut session).await?;
     match res.body {
         PTCPBody::Command(ref c) => {
             if c.first().copied() != Some(0x1A) {
@@ -884,95 +773,110 @@ pub async fn p2p_handshake(
     serial: String,
     relay_mode: bool,
     relays: &RelayHistory,
+    limit: time::Duration,
 ) -> io::Result<(UdpSocket, PTCPSession, Option<RelayLease>)> {
-    let mut cseq = 0;
     let start = Instant::now();
+    let relay_socket = UdpSocket::bind("0.0.0.0:0").await?;
+    let mut lease = None;
 
+    let connecting = connect_device(
+        &socket,
+        &relay_socket,
+        &serial,
+        relay_mode,
+        relays,
+        &mut lease,
+    );
+    let result = time::timeout(limit, connecting).await.unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("timed out after {}s", limit.as_secs()),
+        ))
+    });
+    match result {
+        Ok(session) => {
+            info!(
+                "P2P handshake complete (serial={}, relay={}, elapsed_ms={})",
+                serial,
+                relay_mode,
+                start.elapsed().as_millis()
+            );
+            let socket = if relay_mode { relay_socket } else { socket };
+            Ok((socket, session, lease))
+        }
+        Err(e) => {
+            if let Some(lease) = lease {
+                // In the background, so that it does not delay the next attempt.
+                tokio::spawn(async move {
+                    lease
+                        .release_with_socket(&relay_socket, ShutdownReason::Restart)
+                        .await
+                });
+            }
+            Err(e)
+        }
+    }
+}
+
+async fn connect_device(
+    socket: &UdpSocket,
+    relay_socket: &UdpSocket,
+    serial: &str,
+    relay_mode: bool,
+    relays: &RelayHistory,
+    lease: &mut Option<RelayLease>,
+) -> io::Result<PTCPSession> {
     info!(
         "Connecting to P2P service (serial={}, relay={})...",
         serial, relay_mode
     );
-    socket.connect(MAIN_SERVER).await?;
-    let (p2psrv, relay) = discover_bootstrap(&socket, &serial, &mut cseq, relays).await?;
+    let main_server = resolve(MAIN_SERVER).await?;
+    // Connected so that `local_addr` is the address we are reachable at. The relay socket is
+    // not, because its responses come from more than one server.
+    socket.connect(main_server).await?;
+    let (p2psrv, relay) = discover_bootstrap(socket, main_server, serial, relays).await?;
 
     info!("Probing device {}...", serial);
-    let socket2 = UdpSocket::bind("0.0.0.0:0").await?;
-    socket2.connect(&p2psrv).await?;
-    probe_device(&socket2, &serial, &mut cseq).await?;
-
-    let cid: [u8; 8] = rand::random();
-    request_p2p_channel(&socket, &serial, &cid, &mut cseq).await?;
+    request(
+        relay_socket,
+        p2psrv,
+        &format!("/probe/device/{}", serial),
+        "device probe",
+        REQUEST_TIMEOUT,
+        || None,
+    )
+    .await?;
 
     info!("Setting up relay connection...");
-    let (token, agent) = setup_relay_agent(&socket2, &relay, &serial, &mut cseq).await?;
-    let relay_lease = RelayLease {
-        token,
-        relay: relay.clone(),
-        agent: agent.clone(),
-    };
-    let res = match wait_device_channel_response(&socket).await {
-        Ok(res) => res,
-        Err(e) => return release_relay_then_err(relay_lease, e).await,
-    };
+    let cid: [u8; 8] = rand::random();
+    let (channel, agent) = tokio::join!(
+        request_p2p_channel(socket, main_server, serial, &cid),
+        setup_relay_agent(relay_socket, &relay, serial, lease),
+    );
+    let (channel, agent) = (channel?, agent?);
 
-    let device_laddr = match response_body_field(&res, "body/LocalAddr") {
-        Ok(value) => value,
-        Err(e) => return release_relay_then_err(relay_lease, e).await,
-    };
-    let device = match response_body_field(&res, "body/PubAddr") {
-        Ok(value) => value,
-        Err(e) => return release_relay_then_err(relay_lease, e).await,
-    };
-
-    if let Err(e) = socket.connect(device).await {
-        return release_relay_then_err(relay_lease, e).await;
-    }
-    if let Err(e) = establish_relay_channel(&socket2, &serial, &agent, &mut cseq).await {
-        return release_relay_then_err(relay_lease, e).await;
-    }
-    info!("Relay channel established; starting PTCP handshake");
+    establish_relay_channel(relay_socket, main_server, serial, agent).await?;
+    relay_socket.connect(agent).await?;
 
     info!(
         "Initiating PTCP session (serial={}, relay={})...",
         serial, relay_mode
     );
     let mut session = PTCPSession::new();
-
-    if let Err(e) = socket2.ptcp_request(session.send(PTCPBody::Sync)).await {
-        return release_relay_then_err(relay_lease, e).await;
-    }
-    let sync_response = match socket2.ptcp_read().await {
-        Ok(packet) => packet,
-        Err(e) => return release_relay_then_err(relay_lease, e.into()).await,
-    };
-    session.recv(sync_response);
-
+    open_ptcp(relay_socket, &mut session).await?;
     if relay_mode {
-        info!("Relay mode enabled");
-        return Ok((socket2, session, Some(relay_lease)));
+        return Ok(session);
     }
 
-    let sign = match negotiate_relay_sign(&socket2, &mut session).await {
-        Ok(sign) => sign,
-        Err(e) => return release_relay_then_err(relay_lease, e).await,
-    };
-
+    let sign = negotiate_relay_sign(relay_socket, &mut session).await?;
+    let device_laddr = response_body_field(&channel, "body/LocalAddr")?;
+    let device = response_body_field(&channel, "body/PubAddr")?;
     info!(
         "Establishing direct P2P connection (serial={}, relay={})...",
         serial, relay_mode
     );
-    let session = match perform_direct_handshake(&socket, device, device_laddr, &cid, &sign).await {
-        Ok(session) => session,
-        Err(e) => return release_relay_then_err(relay_lease, e).await,
-    };
-
-    info!(
-        "P2P handshake complete (serial={}, relay={}, elapsed_ms={})",
-        serial,
-        relay_mode,
-        start.elapsed().as_millis()
-    );
-    Ok((socket, session, Some(relay_lease)))
+    socket.connect(device).await?;
+    perform_direct_handshake(socket, device, device_laddr, &cid, &sign).await
 }
 
 #[derive(Debug)]
@@ -986,6 +890,13 @@ struct DHResponse {
 }
 
 impl DHResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
     fn parse_body(body: &str) -> io::Result<HashMap<String, String>> {
         let mut parser = EventReader::from_str(body);
         let mut stack = Vec::new();
@@ -1066,114 +977,60 @@ impl DHResponse {
     }
 }
 
-#[async_trait]
-trait DHP2P {
-    async fn dh_request(&self, path: &str, body: Option<&str>, seq: &mut u32) -> io::Result<()>;
-    async fn dh_read_raw(&self) -> io::Result<DHResponse>;
+fn build_request(path: &str, body: Option<&str>, cseq: u32) -> String {
+    let method = if body.is_some() { "NFPOST" } else { "NFGET" };
+    let body = body.unwrap_or("");
 
-    async fn dh_read(&self) -> io::Result<DHResponse> {
-        let res = self.dh_read_raw().await?;
+    let nonce = rand::random::<u32>();
+    let created = server_now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let password = format!("{}{}DHP2P:{}:{}", nonce, created, USERNAME, USERKEY);
+    let digest = base64::engine::general_purpose::STANDARD.encode(sha1::Sha1::digest(password));
 
-        if res.code < 300 {
-            Ok(res)
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("error response: {} ({})", res.status, res.code),
-            ))
-        }
-    }
+    format!(
+        "{} {} HTTP/1.1\r\n\
+        X-Version: {}\r\n\
+        X-TSVersion: {}\r\n\
+        x-pcs-request-id: {}\r\n\
+        X-ToUType: {}\r\n\
+        CSeq: {}\r\n\
+        Authorization: WSSE profile=\"UsernameToken\"\r\n\
+        X-WSSE: UsernameToken Username=\"{}\", PasswordDigest=\"{}\", Nonce=\"{}\", Created=\"{}\"\r\n\
+        Content-Type: \r\n\
+        Content-Length: {}\r\n\r\n{}",
+        method,
+        path,
+        SDK_VERSION,
+        SDK_TS_VERSION,
+        pcs_request_id(),
+        SDK_TOU_TYPE,
+        cseq,
+        USERNAME,
+        digest,
+        nonce,
+        created,
+        body.len(),
+        body,
+    )
 }
 
-#[async_trait]
-impl DHP2P for UdpSocket {
-    async fn dh_request(&self, path: &str, body: Option<&str>, seq: &mut u32) -> io::Result<()> {
-        let method = match body.is_some() {
-            true => "NFPOST",
-            false => "NFGET",
-        };
-
-        let body = match body {
-            Some(s) => s,
-            None => "",
-        };
-
-        let nonce = rand::random::<u32>();
-        let currdate = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        let pwd = format!("{}{}DHP2P:{}:{}", nonce, currdate, USERNAME, USERKEY);
-
-        let mut hasher = sha1::Sha1::new();
-        hasher.update(pwd);
-        let hash_digest = hasher.finalize();
-        let digest = base64::engine::general_purpose::STANDARD.encode(&hash_digest);
-
-        *seq += 1;
-
-        let req = format!("\
-            {} {} HTTP/1.1\r\n\
-            X-Version: {}\r\n\
-            X-TSVersion: {}\r\n\
-            x-pcs-request-id: {}\r\n\
-            X-ToUType: {}\r\n\
-            CSeq: {}\r\n\
-            Authorization: WSSE profile=\"UsernameToken\"\r\n\
-            X-WSSE: UsernameToken Username=\"{}\", PasswordDigest=\"{}\", Nonce=\"{}\", Created=\"{}\"\r\n\
-            Content-Type: \r\n\
-            Content-Length: {}\r\n\r\n{}",
-            method,
-            path,
-            SDK_VERSION,
-            SDK_TS_VERSION,
-            pcs_request_id(),
-            SDK_TOU_TYPE,
-            seq,
-            USERNAME,
-            digest,
-            nonce,
-            currdate,
-            body.as_bytes().len(),
-            body,
-        );
-
-        debug!(">>> {} {}", peer_addr_display(self), path);
-        trace!("{}", req);
-        trace!("---");
-
-        self.send(req.as_bytes()).await.map(|_| ())
-    }
-
-    async fn dh_read_raw(&self) -> io::Result<DHResponse> {
-        trace!("### {}", peer_addr_display(self));
-
-        let mut buf = [0u8; 4096];
-        let n = self.recv(&mut buf).await?;
-        let res = String::from_utf8_lossy(&buf[0..n]);
-
-        trace!("<<< {}", peer_addr_display(self));
-        trace!("{}", res);
-        trace!("---");
-
-        let res = DHResponse::parse_response(&res)?;
-        debug!(
-            "<<< {} {} {}",
-            peer_addr_display(self),
-            res.code,
-            res.status
-        );
-
-        Ok(res)
-    }
+async fn read_response(socket: &UdpSocket) -> io::Result<(DHResponse, SocketAddr)> {
+    let mut buf = [0u8; 4096];
+    let (n, from) = socket.recv_from(&mut buf).await?;
+    let res = String::from_utf8_lossy(&buf[0..n]);
+    trace!("<<< {}\n{}", from, res);
+    Ok((DHResponse::parse_response(&res)?, from))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        command_tail, format_client_id, next_relay_wait, parse_header_line, xml_body, DHResponse,
-        RELAY_SETUP_INITIAL_WAIT, RELAY_SETUP_TOTAL_TIMEOUT,
+        command_tail, format_client_id, open_ptcp, parse_header_line, request, xml_body,
+        DHResponse, CLOCK_OFFSET_SECS, REQUEST_TIMEOUT,
     };
-    use crate::transport::ptcp::PTCPBody;
+    use crate::transport::ptcp::{PTCPBody, PTCPSession};
     use rand::{rngs::StdRng, Rng, SeedableRng};
-    use std::panic;
+    use std::{io, net::SocketAddr, panic, sync::atomic::Ordering, time::Duration};
+    use tokio::net::UdpSocket;
 
     #[test]
     fn parse_response_rejects_missing_separator() {
@@ -1247,19 +1104,124 @@ mod tests {
         assert_eq!(format_client_id(&cid), "0 1 a 10 ab cd ef ff");
     }
 
-    #[test]
-    fn relay_wait_backoff_doubles_until_setup_cap() {
-        let first = RELAY_SETUP_INITIAL_WAIT;
-        let second = next_relay_wait(first);
-        let third = next_relay_wait(second);
+    async fn bind() -> (UdpSocket, SocketAddr) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        (socket, addr)
+    }
 
-        assert_eq!(first.as_millis(), 500);
-        assert_eq!(second.as_millis(), 1000);
-        assert_eq!(third.as_millis(), 2000);
-        assert_eq!(
-            next_relay_wait(RELAY_SETUP_TOTAL_TIMEOUT),
-            RELAY_SETUP_TOTAL_TIMEOUT
-        );
+    /// Receive a request, returning its number, its `Created` time and the sender.
+    async fn receive(server: &UdpSocket) -> (u32, String, SocketAddr) {
+        let mut buf = [0u8; 4096];
+        let (n, from) = server.recv_from(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf[..n]).to_string();
+        let after = |key: &str, end: char| {
+            let rest = &text[text.find(key).unwrap() + key.len()..];
+            rest[..rest.find(end).unwrap()].to_string()
+        };
+        let cseq = after("CSeq: ", '\r').parse().unwrap();
+        (cseq, after("Created=\"", '"'), from)
+    }
+
+    async fn reply(server: &UdpSocket, to: SocketAddr, status: &str, cseq: u32) {
+        let text = format!("HTTP/1.1 {}\r\nCSeq: {}\r\n\r\n", status, cseq);
+        server.send_to(text.as_bytes(), to).await.unwrap();
+    }
+
+    async fn get(client: &UdpSocket, to: SocketAddr) -> io::Result<DHResponse> {
+        request(client, to, "/test", "test", REQUEST_TIMEOUT, || None).await
+    }
+
+    #[tokio::test]
+    async fn request_takes_only_the_final_response_to_its_own_number() {
+        let (client, _) = bind().await;
+        let (server, addr) = bind().await;
+        let (other_server, _) = bind().await;
+        let serve = async {
+            let (cseq, _, from) = receive(&server).await;
+            server.send_to(b"PTCP not a response", from).await.unwrap();
+            reply(&server, from, "200 Stale", cseq ^ 1).await;
+            reply(&server, from, "404 Stale", cseq ^ 1).await;
+            reply(&server, from, "100 Trying", cseq).await;
+            reply(&other_server, from, "200 Mine", cseq).await;
+        };
+        let (res, _) = tokio::join!(get(&client, addr), serve);
+        assert_eq!(res.unwrap().status, "Mine");
+    }
+
+    #[tokio::test]
+    async fn request_repeats_its_number_and_the_next_request_uses_another() {
+        let (client, _) = bind().await;
+        let (server, addr) = bind().await;
+        let serve = async {
+            let (lost, ..) = receive(&server).await;
+            let (repeated, _, from) = receive(&server).await;
+            assert_eq!(lost, repeated);
+            reply(&server, from, "200 OK", repeated).await;
+            let (next, _, from) = receive(&server).await;
+            assert_ne!(next, repeated);
+            reply(&server, from, "404 Not Found", next).await;
+        };
+        let ask = async {
+            get(&client, addr).await.unwrap();
+            get(&client, addr).await.unwrap_err()
+        };
+        let (err, _) = tokio::join!(ask, serve);
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("Not Found (404)"));
+    }
+
+    #[tokio::test]
+    async fn request_gives_up_at_its_limit() {
+        let (client, _) = bind().await;
+        let (_server, addr) = bind().await;
+        let limit = Duration::from_millis(700);
+        let err = request(&client, addr, "/test", "test", limit, || None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("2 attempts"), "{}", err);
+    }
+
+    #[tokio::test]
+    async fn request_corrects_the_clock_after_a_401() {
+        let (client, _) = bind().await;
+        let (server, addr) = bind().await;
+        let server_time = chrono::Utc::now() + chrono::Duration::hours(3);
+        let serve = async {
+            let (cseq, _, from) = receive(&server).await;
+            let text = format!(
+                "HTTP/1.1 401 Unauthorized\r\nCSeq: {}\r\nDate: {}\r\n\r\n",
+                cseq,
+                server_time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            );
+            server.send_to(text.as_bytes(), from).await.unwrap();
+            let (cseq, created, from) = receive(&server).await;
+            let created = chrono::DateTime::parse_from_rfc3339(&created).unwrap();
+            assert!((created.timestamp() - server_time.timestamp()).abs() <= 2);
+            reply(&server, from, "200 OK", cseq).await;
+        };
+        let (res, _) = tokio::join!(get(&client, addr), serve);
+        CLOCK_OFFSET_SECS.store(0, Ordering::Relaxed);
+        res.unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_ptcp_repeats_a_lost_sync() {
+        let (client, client_addr) = bind().await;
+        let (server, addr) = bind().await;
+        client.connect(addr).await.unwrap();
+        reply(&server, client_addr, "200 Repeated", 1).await;
+        let serve = async {
+            let (mut lost, mut repeated) = ([0u8; 64], [0u8; 64]);
+            let n = server.recv(&mut lost).await.unwrap();
+            assert_eq!(server.recv(&mut repeated).await.unwrap(), n);
+            assert_eq!(lost, repeated);
+            server.send_to(&repeated[..n], client_addr).await.unwrap();
+        };
+        let mut session = PTCPSession::new();
+        let (res, _) = tokio::join!(open_ptcp(&client, &mut session), serve);
+        res.unwrap();
     }
 
     #[test]

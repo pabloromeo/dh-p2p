@@ -65,32 +65,21 @@ pub async fn run_loop<F, Fut>(
                 break;
             }
             restart_reason if restart_reason.is_restart() => {
-                let reset_after_secs = if restart_reason.is_transport_loss() {
-                    config.restart_backoff_loss_reset_after_secs
-                } else {
-                    config.restart_backoff_reset_after_secs
-                };
-                if iteration_duration >= Duration::from_secs(reset_after_secs)
-                    && backoff_secs != config.restart_backoff_initial_secs
-                {
-                    info!(
-                        "Resetting restart backoff to {}s after healthy run of {}s",
-                        config.restart_backoff_initial_secs,
-                        iteration_duration.as_secs()
-                    );
-                    backoff_secs = config.restart_backoff_initial_secs;
-                }
-                warn!(
-                    "Shutdown reason: {:?}, re-handshaking... (iteration {}), backoff {}s",
-                    restart_reason, iteration, backoff_secs
-                );
                 metrics.inc_counter("restart");
-                let jitter_ms = rand::thread_rng().gen_range(0..=config.restart_backoff_jitter_ms);
-                let sleep_dur =
-                    Duration::from_secs(backoff_secs) + Duration::from_millis(jitter_ms);
-                tokio::time::sleep(sleep_dur).await;
-                backoff_secs =
-                    (backoff_secs.saturating_mul(2)).min(config.restart_backoff_max_secs);
+                let delay = restart_delay(
+                    restart_reason,
+                    iteration_duration,
+                    &mut backoff_secs,
+                    &config,
+                );
+                warn!(
+                    "Shutdown reason: {:?}, re-handshaking in {}ms (iteration {}, ran {}s)",
+                    restart_reason,
+                    delay.as_millis(),
+                    iteration,
+                    iteration_duration.as_secs()
+                );
+                tokio::time::sleep(delay).await;
             }
             other => {
                 warn!(
@@ -100,5 +89,52 @@ pub async fn run_loop<F, Fut>(
                 break;
             }
         }
+    }
+}
+
+/// Reconnect at once after a healthy run, such as when the relay reaches its time limit, and
+/// wait longer each time while sessions keep failing.
+fn restart_delay(
+    reason: ShutdownReason,
+    ran_for: Duration,
+    backoff_secs: &mut u64,
+    config: &Config,
+) -> Duration {
+    let healthy_after_secs = if reason.is_transport_loss() {
+        config.restart_backoff_loss_reset_after_secs
+    } else {
+        config.restart_backoff_reset_after_secs
+    };
+    if ran_for >= Duration::from_secs(healthy_after_secs) {
+        *backoff_secs = config.restart_backoff_initial_secs;
+        return Duration::ZERO;
+    }
+    let jitter_ms = rand::thread_rng().gen_range(0..=config.restart_backoff_jitter_ms);
+    let delay = Duration::from_secs(*backoff_secs) + Duration::from_millis(jitter_ms);
+    *backoff_secs = (backoff_secs.saturating_mul(2)).min(config.restart_backoff_max_secs);
+    delay
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_waits_only_while_sessions_keep_failing() {
+        let config = Config {
+            restart_backoff_jitter_ms: 0,
+            ..Config::default()
+        };
+        let mut backoff = config.restart_backoff_initial_secs;
+        let mut delay = |reason, ran_secs| {
+            restart_delay(reason, Duration::from_secs(ran_secs), &mut backoff, &config).as_secs()
+        };
+
+        assert_eq!(delay(ShutdownReason::RestartPtcpSendRefused, 1800), 0);
+        assert_eq!(delay(ShutdownReason::Restart, 15), 1);
+        assert_eq!(delay(ShutdownReason::Restart, 15), 2);
+        assert_eq!(delay(ShutdownReason::RestartPtcpGap, 120), 4);
+        assert_eq!(delay(ShutdownReason::RestartWatchdog, 120), 0);
+        assert_eq!(delay(ShutdownReason::Restart, 1), 1);
     }
 }
