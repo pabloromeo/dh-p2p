@@ -15,14 +15,38 @@ use tokio::{
 };
 
 use crate::buffer::JitterBuffer;
-use crate::config::DropPolicy;
 use crate::fdlog::log_fd_snapshot;
 use crate::shutdown::ShutdownReason;
-use crate::transport::ptcp::{PTCPBody, PTCPEvent, PTCPPayload, PTCPSession, PTCP};
+use crate::transport::ptcp::{PTCPBody, PTCPEvent, PTCPPayload, PTCPReadError, PTCPSession, PTCP};
 
 type RealmForwarders = Arc<Mutex<HashMap<u32, RealmForwarder>>>;
 static NEXT_REALM_FORWARDER_ID: AtomicU64 = AtomicU64::new(1);
 const PTCP_CURSOR_WRAP_LOG_WINDOW: u32 = 64 * 1024 * 1024;
+/// A client that accepts no data for this long is disconnected.
+const CLIENT_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+const WARN_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Lets one message through per interval and counts the ones it held back.
+#[derive(Default)]
+struct LogLimiter {
+    last: Option<Instant>,
+    suppressed: u64,
+}
+
+impl LogLimiter {
+    /// Number of messages suppressed since the last one, or `None` to stay quiet.
+    fn allow(&mut self, now: Instant) -> Option<u64> {
+        if self
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) < WARN_INTERVAL)
+        {
+            self.suppressed += 1;
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.suppressed))
+    }
+}
 
 pub struct ResetBurstTracker {
     window: Duration,
@@ -108,6 +132,9 @@ pub struct ClientChannel {
     space_available: Arc<tokio::sync::Notify>,
     /// Flag to mark the channel as closed, preventing further pushes
     closed: Arc<AtomicBool>,
+    /// The byte stream is broken, so the client must be disconnected right away
+    aborted: Arc<AtomicBool>,
+    abort_signal: Arc<tokio::sync::Notify>,
 }
 
 impl ClientChannel {
@@ -117,6 +144,8 @@ impl ClientChannel {
             not_empty: Arc::new(tokio::sync::Notify::new()),
             space_available: Arc::new(tokio::sync::Notify::new()),
             closed: Arc::new(AtomicBool::new(false)),
+            aborted: Arc::new(AtomicBool::new(false)),
+            abort_signal: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -125,6 +154,36 @@ impl ClientChannel {
         self.closed.store(true, Ordering::SeqCst);
         // Wake up any blocked push() calls so they can see the closed flag
         self.space_available.notify_waiters();
+        // Wake up recv() so the client connection ends once the buffer is drained
+        self.not_empty.notify_one();
+    }
+
+    /// Disconnect a client whose stream can no longer be delivered intact. Skipping bytes
+    /// instead would desynchronise RTSP for as long as the client stays connected.
+    fn abort(&self, realm: u32, reason: &str, health: &HealthCounters) {
+        if self.aborted.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let was_closed = self.is_closed();
+        self.close();
+        self.abort_signal.notify_waiters();
+        if !was_closed {
+            warn!("Realm {:08x}: closing client, {}", realm, reason);
+            health.forced_client_closes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::SeqCst)
+    }
+
+    async fn wait_aborted(&self) {
+        let notified = self.abort_signal.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.is_aborted() {
+            notified.await;
+        }
     }
 
     /// Check if the channel is closed
@@ -132,14 +191,7 @@ impl ClientChannel {
         self.closed.load(Ordering::SeqCst)
     }
 
-    pub async fn push(
-        &self,
-        data: Vec<u8>,
-        capacity: usize,
-        drop_policy: DropPolicy,
-        realm: u32,
-        health: &HealthCounters,
-    ) {
+    pub async fn push(&self, data: Vec<u8>, capacity: usize, realm: u32, health: &HealthCounters) {
         // Check if channel is closed before pushing
         if self.is_closed() {
             debug!("Realm {:08x}: push skipped - channel closed", realm);
@@ -147,7 +199,7 @@ impl ClientChannel {
         }
 
         loop {
-            // Re-check closed flag on each iteration (for Block policy waits)
+            // Re-check closed flag after waiting for space
             if self.is_closed() {
                 debug!(
                     "Realm {:08x}: push aborted - channel closed during wait",
@@ -163,52 +215,14 @@ impl ClientChannel {
                 return;
             }
 
-            match drop_policy {
-                DropPolicy::Block => {
-                    // Release lock and wait for space to be available
-                    // Use a timeout to prevent indefinite blocking if consumer dies
-                    drop(buf);
-                    const BLOCK_TIMEOUT_SECS: u64 = 5;
-                    match tokio::time::timeout(
-                        Duration::from_secs(BLOCK_TIMEOUT_SECS),
-                        self.space_available.notified(),
-                    )
-                    .await
-                    {
-                        Ok(()) => {
-                            // Got notification, retry push in next loop iteration
-                            // The notification might be because channel was closed
-                        }
-                        Err(_) => {
-                            warn!(
-                                "Realm {:08x}: push blocked for {}s, dropping frame to prevent deadlock",
-                                realm, BLOCK_TIMEOUT_SECS
-                            );
-                            health.drops_newest.fetch_add(1, Ordering::Relaxed);
-                            return;
-                        }
-                    }
-                }
-                DropPolicy::DropNewest => {
-                    warn!(
-                        "Realm {:08x} dropping newest frame due to full buffer (DropNewest)",
-                        realm
-                    );
-                    health.drops_newest.fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
-                DropPolicy::DropOldestKeepLatest => {
-                    if let Some(_dropped) = buf.pop_front() {
-                        warn!(
-                            "Realm {:08x} dropped oldest frame to keep latest (DropOldestKeepLatest)",
-                            realm
-                        );
-                        health.drops_oldest.fetch_add(1, Ordering::Relaxed);
-                    }
-                    buf.push_back(data);
-                    self.not_empty.notify_one();
-                    return;
-                }
+            // Wait for space, but not forever in case the client is stuck.
+            drop(buf);
+            if tokio::time::timeout(CLIENT_STALL_TIMEOUT, self.space_available.notified())
+                .await
+                .is_err()
+            {
+                self.abort(realm, "it accepted no data for 5s", health);
+                return;
             }
         }
     }
@@ -217,6 +231,9 @@ impl ClientChannel {
         loop {
             {
                 let mut buf = self.buffer.lock().await;
+                if self.is_aborted() {
+                    return None;
+                }
                 if let Some(data) = buf.pop_front() {
                     // Notify potential producers waiting for space
                     self.space_available.notify_one();
@@ -269,7 +286,6 @@ impl RealmForwarder {
         &self,
         data: Vec<u8>,
         queue_capacity: usize,
-        drop_policy: DropPolicy,
         realm: u32,
         health: &HealthCounters,
     ) {
@@ -284,34 +300,11 @@ impl RealmForwarder {
             return;
         }
 
-        match drop_policy {
-            DropPolicy::Block => {
-                // Preserve reader isolation: we cannot block globally here.
-                warn!(
-                    "Realm {:08x}: forwarder queue full (Block), dropping newest frame to keep other realms flowing",
-                    realm
-                );
-                health.drops_newest.fetch_add(1, Ordering::Relaxed);
-            }
-            DropPolicy::DropNewest => {
-                warn!(
-                    "Realm {:08x}: forwarder queue full (DropNewest), dropping newest frame",
-                    realm
-                );
-                health.drops_newest.fetch_add(1, Ordering::Relaxed);
-            }
-            DropPolicy::DropOldestKeepLatest => {
-                if queue.pop_front().is_some() {
-                    warn!(
-                        "Realm {:08x}: forwarder queue full (DropOldestKeepLatest), dropping oldest frame to keep latest",
-                        realm
-                    );
-                    health.drops_oldest.fetch_add(1, Ordering::Relaxed);
-                }
-                queue.push_back(data);
-                self.not_empty.notify_one();
-            }
-        }
+        // The reader serves every realm, so it cannot wait for this one.
+        queue.clear();
+        self.target_channel
+            .abort(realm, "it is too slow and its queue is full", health);
+        self.close();
     }
 }
 
@@ -319,7 +312,6 @@ fn spawn_forwarder_worker(
     realm: u32,
     forwarder: RealmForwarder,
     channel_capacity: usize,
-    drop_policy: DropPolicy,
     health: Arc<HealthCounters>,
     realm_forwarders: RealmForwarders,
 ) {
@@ -333,7 +325,7 @@ fn spawn_forwarder_worker(
             if let Some(data) = next_data {
                 forwarder
                     .target_channel
-                    .push(data, channel_capacity, drop_policy.clone(), realm, &health)
+                    .push(data, channel_capacity, realm, &health)
                     .await;
                 continue;
             }
@@ -361,7 +353,6 @@ fn create_realm_forwarder(
     realm: u32,
     channel: ClientChannel,
     channel_capacity: usize,
-    drop_policy: DropPolicy,
     health: Arc<HealthCounters>,
     realm_forwarders: RealmForwarders,
 ) -> RealmForwarder {
@@ -375,7 +366,6 @@ fn create_realm_forwarder(
         realm,
         forwarder.clone(),
         channel_capacity,
-        drop_policy,
         health,
         realm_forwarders,
     );
@@ -401,7 +391,11 @@ pub async fn process_writer(
             None => break,
         };
 
-        if let Err(e) = writer.write_all(&data).await {
+        let written = tokio::select! {
+            res = writer.write_all(&data) => res,
+            _ = channel.wait_aborted() => break,
+        };
+        if let Err(e) = written {
             if is_peer_reset_error(&e) {
                 log_peer_reset_event(
                     "Writer",
@@ -444,9 +438,20 @@ pub async fn process_reader(
         realm_id, peer
     );
     let mut stop_reason = "shutdown";
+    let channel = channels
+        .lock()
+        .unwrap()
+        .get(&realm_id)
+        .cloned()
+        .unwrap_or_else(ClientChannel::new);
 
     loop {
         let n = tokio::select! {
+            _ = channel.wait_aborted() => {
+                stop_reason = "forced_close";
+                let _ = dh_tx.send(PTCPEvent::Disconnect(realm_id)).await;
+                break;
+            }
             res = reader.read(&mut buf) => {
                 match res {
                     Ok(n) => {
@@ -605,7 +610,6 @@ async fn send_to_clients(
     packets: Vec<(u32, Vec<u8>)>,
     channels: &Arc<Mutex<HashMap<u32, ClientChannel>>>,
     realm_forwarders: &RealmForwarders,
-    drop_policy: DropPolicy,
     capacity: usize,
     health: &Arc<HealthCounters>,
 ) {
@@ -636,7 +640,6 @@ async fn send_to_clients(
                     realm,
                     channel.clone(),
                     capacity,
-                    drop_policy.clone(),
                     health.clone(),
                     realm_forwarders.clone(),
                 )
@@ -645,16 +648,13 @@ async fn send_to_clients(
                 realm,
                 channel.clone(),
                 capacity,
-                drop_policy.clone(),
                 health.clone(),
                 realm_forwarders.clone(),
             ),
         };
 
         let queue_capacity = capacity.max(1);
-        forwarder
-            .enqueue(data, queue_capacity, drop_policy.clone(), realm, health)
-            .await;
+        forwarder.enqueue(data, queue_capacity, realm, health).await;
     }
 }
 
@@ -690,34 +690,31 @@ fn log_peer_reset_event(
     health.tcp_peer_disconnects.fetch_add(1, Ordering::Relaxed);
     let (resets_last_min, burst) = reset_tracker.record();
     let active_realms = channels.lock().unwrap().len();
-    let drops_newest = health.drops_newest.load(Ordering::Relaxed);
-    let drops_oldest = health.drops_oldest.load(Ordering::Relaxed);
+    let forced_closes = health.forced_client_closes.load(Ordering::Relaxed);
     let jitter_late_drops = health.jitter_late_drops.load(Ordering::Relaxed);
 
     if burst {
         health.tcp_peer_reset_bursts.fetch_add(1, Ordering::Relaxed);
         warn!(
-            "{}: high reset burst from client {} (realm {:08x}, resets_last_min={}, active_realms={}, drops_newest={}, drops_oldest={}, jitter_late_drops={}, err={})",
+            "{}: high reset burst from client {} (realm {:08x}, resets_last_min={}, active_realms={}, forced_client_closes={}, jitter_late_drops={}, err={})",
             source,
             peer,
             realm_id,
             resets_last_min,
             active_realms,
-            drops_newest,
-            drops_oldest,
+            forced_closes,
             jitter_late_drops,
             error
         );
     } else {
         info!(
-            "{}: expected client disconnect via reset {} (realm {:08x}, resets_last_min={}, active_realms={}, drops_newest={}, drops_oldest={}, jitter_late_drops={}, err={})",
+            "{}: expected client disconnect via reset {} (realm {:08x}, resets_last_min={}, active_realms={}, forced_client_closes={}, jitter_late_drops={}, err={})",
             source,
             peer,
             realm_id,
             resets_last_min,
             active_realms,
-            drops_newest,
-            drops_oldest,
+            forced_closes,
             jitter_late_drops,
             error
         );
@@ -732,8 +729,6 @@ pub struct HealthCounters {
     pub packets_from_device: AtomicU64,
     pub packets_to_device: AtomicU64,
     pub packets_to_clients: AtomicU64,
-    pub drops_newest: AtomicU64,
-    pub drops_oldest: AtomicU64,
     pub jitter_enabled: AtomicBool,
     pub jitter_in_packets: AtomicU64,
     pub jitter_in_bytes: AtomicU64,
@@ -744,6 +739,44 @@ pub struct HealthCounters {
     pub tcp_peer_disconnects: AtomicU64,
     pub tcp_peer_resets: AtomicU64,
     pub tcp_peer_reset_bursts: AtomicU64,
+    pub ptcp_gaps: AtomicU64,
+    pub ptcp_gap_missing_bytes: AtomicU64,
+    pub ptcp_gaps_unrecovered: AtomicU64,
+    pub ptcp_reordered: AtomicU64,
+    pub ptcp_retransmits_received: AtomicU64,
+    pub ptcp_retransmits_sent: AtomicU64,
+    pub ptcp_malformed: AtomicU64,
+    pub forced_client_closes: AtomicU64,
+    /// Bytes received since the session started. Unlike the counters above this is not
+    /// reset by the health log.
+    pub ptcp_rx_position: AtomicU64,
+    /// Receive window last advertised by the device.
+    pub ptcp_peer_window: AtomicU64,
+}
+
+fn note_malformed(health: &HealthCounters, log: &mut LogLimiter, reason: &str) {
+    health.ptcp_malformed.fetch_add(1, Ordering::Relaxed);
+    if let Some(suppressed) = log.allow(Instant::now()) {
+        warn!(
+            "PTCP malformed packet: {} (suppressed={})",
+            reason, suppressed
+        );
+    }
+}
+
+/// Split in-order bodies into messages. A body normally holds exactly one, but a resend may
+/// combine what was originally sent separately.
+fn split_messages(bodies: Vec<(u32, Vec<u8>)>) -> Vec<(u32, Vec<u8>)> {
+    let mut messages = Vec::with_capacity(bodies.len());
+    for (mut seq, mut body) in bodies {
+        while !body.is_empty() {
+            let rest = body.split_off(PTCPBody::message_len(&body));
+            let next = seq.wrapping_add(body.len() as u32);
+            messages.push((seq, std::mem::replace(&mut body, rest)));
+            seq = next;
+        }
+    }
+    messages
 }
 
 /**
@@ -757,11 +790,11 @@ pub async fn dh_reader(
     mut shutdown: watch::Receiver<ShutdownReason>,
     shutdown_tx: Arc<watch::Sender<ShutdownReason>>,
     last_activity: Arc<Mutex<std::time::Instant>>,
-    drop_policy: DropPolicy,
     buffer_ms: u64,
     channel_capacity: usize,
     health: Arc<HealthCounters>,
     heartbeat_ok: Option<Arc<AtomicBool>>,
+    gap_timeout: Duration,
 ) {
     let realm_forwarders: RealmForwarders = Arc::new(Mutex::new(HashMap::new()));
 
@@ -776,16 +809,18 @@ pub async fn dh_reader(
     let mut last_late_dropped: u64 = 0;
     let mut logged_cursor_near_wrap = false;
     let mut logged_cursor_wrapped = false;
+    let mut gap_log = LogLimiter::default();
+    let mut malformed_log = LogLimiter::default();
 
-    // Create a tick interval for the buffer (runs every 10ms)
+    // Drives the jitter buffer and the PTCP timers (runs every 10ms)
     let mut tick_interval = tokio::time::interval(Duration::from_millis(10));
     tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
             // Handle incoming packets
-            result = socket.ptcp_read() => {
-                let packet = match result {
+            result = socket.ptcp_read_segment() => {
+                let segment = match result {
                     Ok(p) => p,
                     Err(e) => {
                         // Handle read errors
@@ -797,13 +832,19 @@ pub async fn dh_reader(
                         // Non-fatal errors (malformed packets) - log and continue
                         // Don't update session state for malformed packets
                         debug!("PTCP non-fatal read error: {}, continuing", e);
+                        if let PTCPReadError::Malformed(msg) = &e {
+                            note_malformed(&health, &mut malformed_log, msg);
+                        }
                         continue;
                     }
                 };
 
-                let seq = packet.sent;
-                let body_len = packet.body_len();
-                let ack_cursor = packet.recv_after_body();
+                let seq = segment.seq();
+                let body_len = segment.body_len();
+                let ack_cursor = seq.wrapping_add(body_len as u32);
+                health
+                    .ptcp_peer_window
+                    .store(u64::from(segment.peer_window()), Ordering::Relaxed);
                 if !logged_cursor_near_wrap && seq >= u32::MAX - PTCP_CURSOR_WRAP_LOG_WINDOW {
                     info!(
                         "PTCP inbound byte cursor near u32 wrap: seq={} body_len={} ack_cursor={} wrap_window_bytes={}",
@@ -818,7 +859,8 @@ pub async fn dh_reader(
                     );
                     logged_cursor_wrapped = true;
                 }
-                let packet = session.lock().unwrap().recv(packet);
+                let now = Instant::now();
+                let inbound = session.lock().unwrap().on_segment(segment, now);
                 {
                     let mut last = last_activity.lock().unwrap();
                     *last = std::time::Instant::now();
@@ -827,116 +869,206 @@ pub async fn dh_reader(
                     flag.store(true, Ordering::Relaxed);
                 }
 
-                // Handle empty packets
-                if let PTCPBody::Empty = packet.body {
-                    continue;
+                if inbound.peer_reset {
+                    warn!("PTCP session reset by the device, triggering restart");
+                    let _ = shutdown_tx.send(ShutdownReason::RestartPtcpPeerClosed);
+                    break;
                 }
-
-                // Send ACK
-                let p = session.lock().unwrap().send(PTCPBody::Empty);
-                if let Err(e) = socket.ptcp_request(p).await {
-                    if log_ptcp_send_error_and_restart("PTCP ack send", &e, &shutdown_tx) {
-                        break;
-                    }
-                }
-
-                match packet.body {
-                    PTCPBody::Status(realm, status) => {
-                        if status == "CONN" {
-                            info!("Realm {:08x} streaming ready; notifying waiter", realm);
-                            if let Some(sender) = conn_channels.lock().unwrap().remove(&realm) {
-                                let _ = sender.send(true);
-                            } else {
-                                warn!("Realm {:08x} ready but no waiter found", realm);
-                            }
-                            log_fd_state("dh_reader conn ready", &channels, &conn_channels);
-                        } else if status == "DISC" || status.starts_with("DISC") {
-                            // Close channel before removing to prevent race condition
-                            let removed = {
-                                let mut chans = channels.lock().unwrap();
-                                if let Some(channel) = chans.get(&realm) {
-                                    channel.close();
-                                }
-                                chans.remove(&realm)
-                            };
-                            if removed.is_some() {
-                                warn!(
-                                    "Realm {:08x} device sent DISC; removing client channel",
-                                    realm
-                                );
-                                log_fd_state("dh_reader device disc", &channels, &conn_channels);
-                            } else {
-                                debug!("Realm {:08x} device sent DISC (already removed)", realm);
-                            }
-                        } else {
-                            info!("Realm {:08x} status: {}", realm, status);
-                        }
-                    }
-                    PTCPBody::Payload(payload) => {
-                        let payload_len = payload.data.len() as u64;
-                        if jitter_buffer.is_some() {
-                            health
-                                .jitter_in_packets
-                                .fetch_add(1, Ordering::Relaxed);
-                            health.jitter_in_bytes.fetch_add(payload_len, Ordering::Relaxed);
-                        }
-                        health.bytes_from_device.fetch_add(
-                            payload.data.len() as u64,
-                            Ordering::Relaxed,
+                if let Some(missing) = inbound.gap_opened {
+                    health.ptcp_gaps.fetch_add(1, Ordering::Relaxed);
+                    health
+                        .ptcp_gap_missing_bytes
+                        .fetch_add(missing, Ordering::Relaxed);
+                    if let Some(suppressed) = gap_log.allow(now) {
+                        warn!(
+                            "PTCP gap: {} bytes missing before seq={}, holding later data and requesting a resend (suppressed={})",
+                            missing, seq, suppressed
                         );
-                        health.packets_from_device.fetch_add(1, Ordering::Relaxed);
-                        if let Some(ref mut buffer) = jitter_buffer {
-                            // Insert and get ready packets
-                            let ready = buffer.insert(seq, payload.realm, payload.data);
-                            let late_now = buffer.late_dropped();
-                            let late_delta = late_now.saturating_sub(last_late_dropped);
-                            if late_delta > 0 {
-                                health
-                                    .jitter_late_drops
-                                    .fetch_add(late_delta, Ordering::Relaxed);
-                                last_late_dropped = late_now;
+                    }
+                }
+                health
+                    .ptcp_retransmits_received
+                    .fetch_add(inbound.retransmit.into(), Ordering::Relaxed);
+                health
+                    .ptcp_reordered
+                    .fetch_add(inbound.reordered.into(), Ordering::Relaxed);
+                health
+                    .ptcp_retransmits_sent
+                    .fetch_add(inbound.resent, Ordering::Relaxed);
+                if inbound.discarded {
+                    note_malformed(&health, &mut malformed_log, "sequence far beyond the window");
+                }
+
+                let mut send_refused = false;
+                for p in inbound.replies {
+                    if let Err(e) = socket.ptcp_request(p).await {
+                        if log_ptcp_send_error_and_restart("PTCP ack send", &e, &shutdown_tx) {
+                            send_refused = true;
+                            break;
+                        }
+                    }
+                }
+                if send_refused {
+                    break;
+                }
+
+                let mut restart = None;
+                for (seq, body) in split_messages(inbound.ready) {
+                    health
+                        .ptcp_rx_position
+                        .fetch_add(body.len() as u64, Ordering::Relaxed);
+                    let parsed = match PTCPBody::parse(&body) {
+                        Ok(parsed) => parsed,
+                        Err(e) => {
+                            // These bytes are lost to whichever client they were for.
+                            note_malformed(&health, &mut malformed_log, &e.to_string());
+                            if body[0] == 0x10 {
+                                let realm = body
+                                    .get(4..8)
+                                    .map(|b| u32::from_be_bytes(b.try_into().unwrap()));
+                                if let Some(realm) = realm {
+                                    let channel = channels.lock().unwrap().get(&realm).cloned();
+                                    if let Some(channel) = channel {
+                                        channel.abort(realm, "its data was malformed", &health);
+                                    }
+                                } else {
+                                    restart = Some(ShutdownReason::RestartPtcpGap);
+                                }
                             }
-                            let depth = buffer.buffered_len() as u64;
-                            update_max(&health.jitter_max_depth, depth);
-                            if !ready.is_empty() {
-                                let ready_bytes: u64 =
-                                    ready.iter().map(|(_, d)| d.len() as u64).sum();
+                            continue;
+                        }
+                    };
+                    match parsed {
+                        PTCPBody::Status(realm, status) => {
+                            if status == "CONN" {
+                                info!("Realm {:08x} streaming ready; notifying waiter", realm);
+                                if let Some(sender) = conn_channels.lock().unwrap().remove(&realm) {
+                                    let _ = sender.send(true);
+                                } else {
+                                    warn!("Realm {:08x} ready but no waiter found", realm);
+                                }
+                                log_fd_state("dh_reader conn ready", &channels, &conn_channels);
+                            } else if status == "DISC" || status.starts_with("DISC") {
+                                // Close channel before removing to prevent race condition
+                                let removed = {
+                                    let mut chans = channels.lock().unwrap();
+                                    if let Some(channel) = chans.get(&realm) {
+                                        channel.close();
+                                    }
+                                    chans.remove(&realm)
+                                };
+                                if removed.is_some() {
+                                    warn!(
+                                        "Realm {:08x} device sent DISC; removing client channel",
+                                        realm
+                                    );
+                                    log_fd_state("dh_reader device disc", &channels, &conn_channels);
+                                } else {
+                                    debug!("Realm {:08x} device sent DISC (already removed)", realm);
+                                }
+                            } else {
+                                info!("Realm {:08x} status: {}", realm, status);
+                            }
+                        }
+                        PTCPBody::Payload(payload) => {
+                            let payload_len = payload.data.len() as u64;
+                            if jitter_buffer.is_some() {
                                 health
-                                    .jitter_out_packets
-                                    .fetch_add(ready.len() as u64, Ordering::Relaxed);
-                                health
-                                    .jitter_out_bytes
-                                    .fetch_add(ready_bytes, Ordering::Relaxed);
+                                    .jitter_in_packets
+                                    .fetch_add(1, Ordering::Relaxed);
+                                health.jitter_in_bytes.fetch_add(payload_len, Ordering::Relaxed);
+                            }
+                            health.bytes_from_device.fetch_add(
+                                payload.data.len() as u64,
+                                Ordering::Relaxed,
+                            );
+                            health.packets_from_device.fetch_add(1, Ordering::Relaxed);
+                            if let Some(ref mut buffer) = jitter_buffer {
+                                // Insert and get ready packets
+                                let ready = buffer.insert(seq, payload.realm, payload.data);
+                                let late_now = buffer.late_dropped();
+                                let late_delta = late_now.saturating_sub(last_late_dropped);
+                                if late_delta > 0 {
+                                    health
+                                        .jitter_late_drops
+                                        .fetch_add(late_delta, Ordering::Relaxed);
+                                    last_late_dropped = late_now;
+                                }
+                                let depth = buffer.buffered_len() as u64;
+                                update_max(&health.jitter_max_depth, depth);
+                                if !ready.is_empty() {
+                                    let ready_bytes: u64 =
+                                        ready.iter().map(|(_, d)| d.len() as u64).sum();
+                                    health
+                                        .jitter_out_packets
+                                        .fetch_add(ready.len() as u64, Ordering::Relaxed);
+                                    health
+                                        .jitter_out_bytes
+                                        .fetch_add(ready_bytes, Ordering::Relaxed);
+                                    send_to_clients(
+                                        ready,
+                                        &channels,
+                                        &realm_forwarders,
+                                        channel_capacity,
+                                        &health,
+                                    )
+                                    .await;
+                                }
+                            } else {
+                                // No buffering - send directly
+                                let packets = vec![(payload.realm, payload.data)];
                                 send_to_clients(
-                                    ready,
+                                    packets,
                                     &channels,
                                     &realm_forwarders,
-                                    drop_policy.clone(),
                                     channel_capacity,
                                     &health,
                                 )
                                 .await;
                             }
-                        } else {
-                            // No buffering - send directly
-                            let packets = vec![(payload.realm, payload.data)];
-                            send_to_clients(
-                                packets,
-                                &channels,
-                                &realm_forwarders,
-                                drop_policy.clone(),
-                                channel_capacity,
-                                &health,
-                            )
-                            .await;
                         }
+                        // The SDK treats this message as the end of the channel.
+                        PTCPBody::Command(c) if c[0] == 0x14 => {
+                            warn!("Device closed the PTCP channel, triggering restart");
+                            restart = Some(ShutdownReason::RestartPtcpPeerClosed);
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                }
+                if let Some(reason) = restart {
+                    let _ = shutdown_tx.send(reason);
+                    break;
                 }
             }
 
-            // Periodic tick to flush the buffer
-            _ = tick_interval.tick(), if jitter_buffer.is_some() => {
+            // Periodic PTCP timers and jitter buffer flush
+            _ = tick_interval.tick() => {
+                let actions = session.lock().unwrap().on_timer(Instant::now());
+                if let Some((age, missing)) = actions.gap.filter(|(age, _)| *age >= gap_timeout) {
+                    // The realm is part of the missing bytes, so any client may be affected.
+                    // Skipping them would corrupt its stream without anyone noticing.
+                    health.ptcp_gaps_unrecovered.fetch_add(1, Ordering::Relaxed);
+                    warn!(
+                        "PTCP gap not filled within {}ms ({} bytes missing), restarting the session",
+                        age.as_millis(),
+                        missing
+                    );
+                    let _ = shutdown_tx.send(ShutdownReason::RestartPtcpGap);
+                    break;
+                }
+                if actions.send_stalled {
+                    warn!("Device stopped acknowledging our data, restarting the session");
+                    let _ = shutdown_tx.send(ShutdownReason::RestartPtcpSendStalled);
+                    break;
+                }
+                health
+                    .ptcp_retransmits_sent
+                    .fetch_add(actions.resent, Ordering::Relaxed);
+                for p in actions.packets {
+                    if let Err(e) = socket.ptcp_request(p).await {
+                        log_ptcp_send_error("PTCP resend", &e);
+                    }
+                }
                 if let Some(ref mut buffer) = jitter_buffer {
                     let ready = buffer.tick();
                     if !ready.is_empty() {
@@ -952,7 +1084,6 @@ pub async fn dh_reader(
                             ready,
                             &channels,
                             &realm_forwarders,
-                            drop_policy.clone(),
                             channel_capacity,
                             &health,
                         )
@@ -977,7 +1108,6 @@ pub async fn dh_reader(
                         remaining,
                         &channels,
                         &realm_forwarders,
-                        drop_policy.clone(),
                         channel_capacity,
                         &health,
                     )
@@ -1006,88 +1136,35 @@ mod tests {
         (Arc::new(a), Arc::new(b))
     }
 
-    #[tokio::test]
-    async fn drop_policy_drop_newest_drops_when_full() {
-        let channels = Arc::new(Mutex::new(HashMap::new()));
-        let realm_forwarders = Arc::new(Mutex::new(HashMap::new()));
+    /// Dropping queued data would leave a hole in the client's byte stream.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_client_is_disconnected_after_the_timeout() {
         let channel = ClientChannel::new();
-        channels.lock().unwrap().insert(1, channel.clone());
-        let health = Arc::new(HealthCounters::default());
+        let health = HealthCounters::default();
+        channel.push(b"a".to_vec(), 1, 1, &health).await;
+        let started = tokio::time::Instant::now();
+        channel.push(b"b".to_vec(), 1, 1, &health).await;
+        assert_eq!(started.elapsed().as_secs(), CLIENT_STALL_TIMEOUT.as_secs());
 
-        // Fill the channel
-        send_to_clients(
-            vec![(1, b"a".to_vec())],
-            &channels,
-            &realm_forwarders,
-            DropPolicy::DropNewest,
-            1,
-            &health,
-        )
-        .await;
-        // Second send should drop
-        send_to_clients(
-            vec![(1, b"b".to_vec())],
-            &channels,
-            &realm_forwarders,
-            DropPolicy::DropNewest,
-            1,
-            &health,
-        )
-        .await;
-
-        let (shutdown_tx, mut shutdown_rx) = watch::channel::<ShutdownReason>(ShutdownReason::Stop);
-        let first = channel.recv(&mut shutdown_rx).await.unwrap();
-        assert_eq!(first, b"a");
-        // Trigger shutdown so the second recv unblocks and returns None
-        let _ = shutdown_tx.send(ShutdownReason::Restart);
-        assert!(matches!(channel.recv(&mut shutdown_rx).await, None));
+        let (_tx, mut rx) = watch::channel(ShutdownReason::Stop);
+        assert!(channel.is_aborted());
+        assert_eq!(channel.recv(&mut rx).await, None);
+        assert_eq!(health.forced_client_closes.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
-    async fn drop_policy_drop_oldest_keep_latest_keeps_newest() {
+    async fn push_waits_until_space_available() {
         let channel = ClientChannel::new();
         let health = Arc::new(HealthCounters::default());
 
-        channel
-            .push(
-                b"a".to_vec(),
-                1,
-                DropPolicy::DropOldestKeepLatest,
-                1,
-                &health,
-            )
-            .await;
-        channel
-            .push(
-                b"b".to_vec(),
-                1,
-                DropPolicy::DropOldestKeepLatest,
-                1,
-                &health,
-            )
-            .await;
-
-        let (shutdown_tx, mut shutdown_rx) = watch::channel::<ShutdownReason>(ShutdownReason::Stop);
-        let first = channel.recv(&mut shutdown_rx).await.unwrap();
-        assert_eq!(first, b"b");
-        let _ = shutdown_tx.send(ShutdownReason::Restart);
-    }
-
-    #[tokio::test]
-    async fn drop_policy_block_waits_until_space_available() {
-        let channel = ClientChannel::new();
-        let health = Arc::new(HealthCounters::default());
-
-        channel
-            .push(b"a".to_vec(), 1, DropPolicy::Block, 1, &health)
-            .await;
+        channel.push(b"a".to_vec(), 1, 1, &health).await;
 
         let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
         let channel_block = channel.clone();
         let health_block = health.clone();
         tokio::spawn(async move {
             channel_block
-                .push(b"b".to_vec(), 1, DropPolicy::Block, 1, &*health_block)
+                .push(b"b".to_vec(), 1, 1, &*health_block)
                 .await;
             let _ = done_tx.send(());
         });
@@ -1120,18 +1197,14 @@ mod tests {
         let health = Arc::new(HealthCounters::default());
 
         // Push initial data
-        channel
-            .push(b"a".to_vec(), 10, DropPolicy::DropNewest, 1, &health)
-            .await;
+        channel.push(b"a".to_vec(), 10, 1, &health).await;
 
         // Close the channel
         channel.close();
         assert!(channel.is_closed());
 
         // Push after close should be silently ignored
-        channel
-            .push(b"b".to_vec(), 10, DropPolicy::DropNewest, 1, &health)
-            .await;
+        channel.push(b"b".to_vec(), 10, 1, &health).await;
 
         let (_shutdown_tx, mut shutdown_rx) =
             watch::channel::<ShutdownReason>(ShutdownReason::Stop);
@@ -1148,16 +1221,14 @@ mod tests {
         let health = Arc::new(HealthCounters::default());
 
         // Fill the buffer to capacity=1
-        channel
-            .push(b"a".to_vec(), 1, DropPolicy::Block, 1, &health)
-            .await;
+        channel.push(b"a".to_vec(), 1, 1, &health).await;
 
         let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
         let channel_block = channel.clone();
         let health_block = health.clone();
         tokio::spawn(async move {
             channel_block
-                .push(b"b".to_vec(), 1, DropPolicy::Block, 1, &*health_block)
+                .push(b"b".to_vec(), 1, 1, &*health_block)
                 .await;
             let _ = done_tx.send(());
         });
@@ -1204,12 +1275,8 @@ mod tests {
             watch::channel::<ShutdownReason>(ShutdownReason::Stop);
 
         // Push some data
-        channel
-            .push(b"a".to_vec(), 10, DropPolicy::DropNewest, 1, &health)
-            .await;
-        channel
-            .push(b"b".to_vec(), 10, DropPolicy::DropNewest, 1, &health)
-            .await;
+        channel.push(b"a".to_vec(), 10, 1, &health).await;
+        channel.push(b"b".to_vec(), 10, 1, &health).await;
 
         // Close the channel
         channel.close();
@@ -1240,9 +1307,9 @@ mod tests {
             .unwrap()
             .insert(2, fast_realm_channel.clone());
 
-        // Fill slow realm queue so next push blocks under DropPolicy::Block.
+        // Fill slow realm queue so next push blocks .
         slow_realm_channel
-            .push(b"slow-initial".to_vec(), 1, DropPolicy::Block, 1, &health)
+            .push(b"slow-initial".to_vec(), 1, 1, &health)
             .await;
 
         let channels_clone = channels.clone();
@@ -1252,7 +1319,6 @@ mod tests {
                 vec![(1, b"slow-blocked".to_vec()), (2, b"fast".to_vec())],
                 &channels_clone,
                 &realm_forwarders,
-                DropPolicy::Block,
                 1,
                 &health_clone,
             )
@@ -1296,7 +1362,6 @@ mod tests {
             vec![(1, b"old".to_vec())],
             &channels,
             &realm_forwarders,
-            DropPolicy::DropNewest,
             1,
             &health,
         )
@@ -1309,7 +1374,6 @@ mod tests {
             vec![(1, b"new".to_vec())],
             &channels,
             &realm_forwarders,
-            DropPolicy::DropNewest,
             1,
             &health,
         )
@@ -1338,7 +1402,6 @@ mod tests {
             vec![(1, b"a".to_vec())],
             &channels,
             &realm_forwarders,
-            DropPolicy::DropNewest,
             1,
             &health,
         )
@@ -1368,9 +1431,7 @@ mod tests {
         channels.lock().unwrap().insert(1, channel.clone());
 
         // Fill client channel so worker blocks on push under Block policy.
-        channel
-            .push(b"seed".to_vec(), 1, DropPolicy::Block, 1, &health)
-            .await;
+        channel.push(b"seed".to_vec(), 1, 1, &health).await;
 
         send_to_clients(
             vec![
@@ -1382,14 +1443,13 @@ mod tests {
             ],
             &channels,
             &realm_forwarders,
-            DropPolicy::Block,
             1,
             &health,
         )
         .await;
 
         assert!(
-            health.drops_newest.load(Ordering::Relaxed) > 0,
+            health.forced_client_closes.load(Ordering::Relaxed) > 0,
             "bounded forwarder queue should drop when full"
         );
     }
@@ -1404,8 +1464,7 @@ mod tests {
         channels.lock().unwrap().insert(1, slow.clone());
         channels.lock().unwrap().insert(2, fast.clone());
 
-        slow.push(b"seed".to_vec(), 1, DropPolicy::Block, 1, &health)
-            .await;
+        slow.push(b"seed".to_vec(), 1, 1, &health).await;
 
         send_to_clients(
             vec![
@@ -1417,7 +1476,6 @@ mod tests {
             ],
             &channels,
             &realm_forwarders,
-            DropPolicy::Block,
             10,
             &health,
         )
@@ -1454,14 +1512,13 @@ mod tests {
             vec![(1, b"a".to_vec()), (1, b"b".to_vec()), (1, b"c".to_vec())],
             &channels,
             &realm_forwarders,
-            DropPolicy::DropNewest,
             0,
             &health,
         )
         .await;
 
         assert!(
-            health.drops_newest.load(Ordering::Relaxed) > 0,
+            health.forced_client_closes.load(Ordering::Relaxed) > 0,
             "zero channel capacity should not hang and should account dropped packets"
         );
         assert!(channel.buffer.lock().await.is_empty());
@@ -1475,9 +1532,7 @@ mod tests {
         let health = Arc::new(HealthCounters::default());
         channels.lock().unwrap().insert(1, channel.clone());
 
-        channel
-            .push(b"seed".to_vec(), 1, DropPolicy::Block, 1, &health)
-            .await;
+        channel.push(b"seed".to_vec(), 1, 1, &health).await;
         send_to_clients(
             vec![
                 (1, b"q1".to_vec()),
@@ -1486,7 +1541,6 @@ mod tests {
             ],
             &channels,
             &realm_forwarders,
-            DropPolicy::Block,
             3,
             &health,
         )
@@ -1527,7 +1581,6 @@ mod tests {
                     vec![(1, vec![i])],
                     &channels_sender,
                     &forwarders_sender,
-                    DropPolicy::DropNewest,
                     8,
                     &health_sender,
                 )
@@ -1541,7 +1594,6 @@ mod tests {
                     vec![(1, vec![i])],
                     &channels_sender,
                     &forwarders_sender,
-                    DropPolicy::DropNewest,
                     8,
                     &health_sender,
                 )
@@ -1584,8 +1636,7 @@ mod tests {
         let shutdown_tx = Arc::new(shutdown_tx);
         let last_activity = Arc::new(Mutex::new(std::time::Instant::now()));
 
-        slow.push(b"seed".to_vec(), 1, DropPolicy::Block, 1, &health)
-            .await;
+        slow.push(b"seed".to_vec(), 1, 1, &health).await;
 
         let reader_handle = tokio::spawn(dh_reader(
             session.clone(),
@@ -1595,11 +1646,11 @@ mod tests {
             shutdown_rx,
             shutdown_tx.clone(),
             last_activity,
-            DropPolicy::Block,
             0,
             1,
             health.clone(),
             None,
+            Duration::from_secs(5),
         ));
 
         let mut device_session = PTCPSession::new();
@@ -1644,8 +1695,7 @@ mod tests {
         let shutdown_tx = Arc::new(shutdown_tx);
         let last_activity = Arc::new(Mutex::new(std::time::Instant::now()));
 
-        slow.push(b"seed".to_vec(), 1, DropPolicy::Block, 1, &health)
-            .await;
+        slow.push(b"seed".to_vec(), 1, 1, &health).await;
 
         let reader_handle = tokio::spawn(dh_reader(
             session.clone(),
@@ -1655,11 +1705,11 @@ mod tests {
             shutdown_rx,
             shutdown_tx.clone(),
             last_activity,
-            DropPolicy::Block,
             5,
             1,
             health.clone(),
             None,
+            Duration::from_secs(5),
         ));
 
         let mut device_session = PTCPSession::new();
@@ -1687,6 +1737,414 @@ mod tests {
 
         let _ = shutdown_tx.send(ShutdownReason::Restart);
         reader_handle.await.unwrap();
+    }
+
+    // --- PTCP inbound sequencing -------------------------------------------------
+    //
+    // These drive `dh_reader` over real UDP and check the two externally visible
+    // results: the cumulative ACK values sent to the device, and the exact bytes
+    // delivered to the client.
+
+    const SEQ_TEST_REALM: u32 = 0x0000_0001;
+
+    /// Wire bytes of a payload frame (12-byte header + data).
+    fn payload_frame(data: &[u8]) -> Vec<u8> {
+        let mut frame = (0x1000_0000u32 | data.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&SEQ_TEST_REALM.to_be_bytes());
+        frame.extend_from_slice(&[0; 4]);
+        frame.extend_from_slice(data);
+        frame
+    }
+
+    struct SeqHarness {
+        device: Arc<UdpSocket>,
+        client: ClientChannel,
+        shutdown_tx: Arc<watch::Sender<ShutdownReason>>,
+        reader: tokio::task::JoinHandle<()>,
+        health: Arc<HealthCounters>,
+    }
+
+    impl SeqHarness {
+        /// Start a reader whose next expected inbound byte is `start`.
+        async fn start(start: u32, buffer_ms: u64) -> Self {
+            let (reader_socket, device) = connected_udp_pair().await;
+            let client = ClientChannel::new();
+            let channels = Arc::new(Mutex::new(HashMap::from([(
+                SEQ_TEST_REALM,
+                client.clone(),
+            )])));
+            let (shutdown_tx, shutdown_rx) = watch::channel(ShutdownReason::Stop);
+            let shutdown_tx = Arc::new(shutdown_tx);
+            let health = Arc::new(HealthCounters::default());
+            let reader = tokio::spawn(dh_reader(
+                Arc::new(Mutex::new(PTCPSession::with_recv_cursor(start))),
+                reader_socket,
+                channels,
+                Arc::new(Mutex::new(HashMap::new())),
+                shutdown_rx,
+                shutdown_tx.clone(),
+                Arc::new(Mutex::new(Instant::now())),
+                buffer_ms,
+                128,
+                health.clone(),
+                None,
+                Duration::from_millis(400),
+            ));
+            Self {
+                device,
+                client,
+                shutdown_tx,
+                reader,
+                health,
+            }
+        }
+
+        async fn send(&self, seq: u32, body: &[u8]) {
+            self.send_with_flags(seq, [0, 0], body).await
+        }
+
+        async fn send_with_flags(&self, seq: u32, flags: [u8; 2], body: &[u8]) {
+            let mut packet = b"PTCP".to_vec();
+            packet.extend_from_slice(&seq.to_be_bytes());
+            packet.extend_from_slice(&[0; 4]); // recv
+            packet.extend_from_slice(&flags);
+            packet.extend_from_slice(&[0; 10]); // window, lmid, rmid
+            packet.extend_from_slice(body);
+            self.device.send(&packet).await.unwrap();
+        }
+
+        /// ACK cursors of everything sent to the device, until it goes quiet.
+        async fn acks(&self) -> Vec<u32> {
+            let mut acks = Vec::new();
+            let mut buf = [0u8; 2048];
+            while let Ok(res) =
+                tokio::time::timeout(Duration::from_millis(100), self.device.recv(&mut buf)).await
+            {
+                assert!(res.unwrap() >= 24);
+                acks.push(u32::from_be_bytes(buf[8..12].try_into().unwrap()));
+            }
+            acks
+        }
+
+        /// Everything delivered to the client so far, as one byte stream.
+        async fn delivered(&self) -> Vec<u8> {
+            let (_tx, mut rx) = watch::channel(ShutdownReason::Stop);
+            let mut bytes = Vec::new();
+            while let Ok(Some(data)) =
+                tokio::time::timeout(Duration::from_millis(100), self.client.recv(&mut rx)).await
+            {
+                bytes.extend_from_slice(&data);
+            }
+            bytes
+        }
+
+        async fn stop(self) {
+            let _ = self.shutdown_tx.send(ShutdownReason::Restart);
+            self.reader.await.unwrap();
+        }
+    }
+
+    fn assert_never_backwards(acks: &[u32]) {
+        assert!(
+            acks.windows(2)
+                .all(|w| (w[1].wrapping_sub(w[0]) as i32) >= 0),
+            "ACK cursor moved backwards: {:?}",
+            acks
+        );
+    }
+
+    #[tokio::test]
+    async fn seq_lost_packet_is_not_acked_or_skipped() {
+        let h = SeqHarness::start(0, 20).await;
+        let (a, b, c) = (
+            payload_frame(b"AAAA"),
+            payload_frame(b"BBBB"),
+            payload_frame(b"CCCC"),
+        );
+        let end_a = a.len() as u32;
+        h.send(0, &a).await;
+        h.send(end_a + b.len() as u32, &c).await; // B is lost
+
+        let acks = h.acks().await;
+        let delivered = h.delivered().await;
+        h.stop().await;
+        assert_eq!(acks.last(), Some(&end_a), "ACK covers bytes never received");
+        assert_eq!(
+            delivered, b"AAAA",
+            "bytes after a gap must not be delivered"
+        );
+    }
+
+    #[tokio::test]
+    async fn seq_gap_filled_after_jitter_delay_is_delivered() {
+        let h = SeqHarness::start(0, 20).await;
+        let (a, b, c) = (
+            payload_frame(b"AAAA"),
+            payload_frame(b"BBBB"),
+            payload_frame(b"CCCC"),
+        );
+        let (end_a, end_b) = (a.len() as u32, (a.len() + b.len()) as u32);
+        h.send(0, &a).await;
+        h.send(end_b, &c).await;
+        tokio::time::sleep(Duration::from_millis(80)).await; // > buffer_ms
+        h.send(end_a, &b).await;
+
+        let delivered = h.delivered().await;
+        h.stop().await;
+        assert_eq!(delivered, b"AAAABBBBCCCC");
+    }
+
+    #[tokio::test]
+    async fn seq_reordered_packets_keep_ack_monotonic() {
+        let h = SeqHarness::start(0, 50).await;
+        let (a, b, c) = (
+            payload_frame(b"AAAA"),
+            payload_frame(b"BBBB"),
+            payload_frame(b"CCCC"),
+        );
+        let (end_a, end_b) = (a.len() as u32, (a.len() + b.len()) as u32);
+        h.send(0, &a).await;
+        h.send(end_b, &c).await;
+        h.send(end_a, &b).await;
+
+        let acks = h.acks().await;
+        let delivered = h.delivered().await;
+        h.stop().await;
+        assert_eq!(delivered, b"AAAABBBBCCCC");
+        assert_never_backwards(&acks);
+        assert_eq!(acks.last(), Some(&(end_b + c.len() as u32)));
+    }
+
+    #[tokio::test]
+    async fn seq_duplicate_does_not_rewind_ack_or_repeat_bytes() {
+        for buffer_ms in [0, 20] {
+            let h = SeqHarness::start(0, buffer_ms).await;
+            let (a, b) = (payload_frame(b"AAAA"), payload_frame(b"BBBB"));
+            h.send(0, &a).await;
+            h.send(a.len() as u32, &b).await;
+            h.send(0, &a).await;
+
+            let acks = h.acks().await;
+            let delivered = h.delivered().await;
+            h.stop().await;
+            assert_eq!(delivered, b"AAAABBBB", "buffer_ms={}", buffer_ms);
+            assert_never_backwards(&acks);
+            assert_eq!(acks.last(), Some(&((a.len() + b.len()) as u32)));
+        }
+    }
+
+    #[tokio::test]
+    async fn seq_partially_overlapping_retransmit_delivers_only_new_bytes() {
+        let h = SeqHarness::start(0, 20).await;
+        let (a, b, c) = (
+            payload_frame(b"AAAA"),
+            payload_frame(b"BBBB"),
+            payload_frame(b"CCCC"),
+        );
+        let end_a = a.len() as u32;
+        h.send(0, &a).await;
+        h.send(end_a, &b).await;
+        h.send(end_a, &[b.clone(), c.clone()].concat()).await; // B again, plus new C
+
+        let acks = h.acks().await;
+        let delivered = h.delivered().await;
+        h.stop().await;
+        assert_eq!(delivered, b"AAAABBBBCCCC");
+        assert_never_backwards(&acks);
+        assert_eq!(acks.last(), Some(&((a.len() + b.len() + c.len()) as u32)));
+    }
+
+    #[tokio::test]
+    async fn seq_gap_across_u32_wrap_is_held_then_filled() {
+        let (a, b, c) = (
+            payload_frame(b"AAAA"),
+            payload_frame(b"BBBB"),
+            payload_frame(b"CCCC"),
+        );
+        // A ends just before the wrap and the missing B straddles it.
+        let start = 0u32.wrapping_sub(a.len() as u32 + 8);
+        let end_a = start.wrapping_add(a.len() as u32);
+        let end_b = end_a.wrapping_add(b.len() as u32);
+        let end_c = end_b.wrapping_add(c.len() as u32);
+        assert!(end_b < end_a, "B must straddle the wrap");
+
+        let h = SeqHarness::start(start, 20).await;
+        h.send(start, &a).await;
+        h.send(end_b, &c).await;
+        let mut acks = h.acks().await;
+        assert_eq!(acks.last(), Some(&end_a), "ACK covers bytes never received");
+
+        h.send(end_a, &b).await;
+        acks.extend(h.acks().await);
+        let delivered = h.delivered().await;
+        h.stop().await;
+        assert_never_backwards(&acks);
+        assert_eq!(acks.last(), Some(&end_c));
+        assert_eq!(delivered, b"AAAABBBBCCCC");
+    }
+
+    #[tokio::test]
+    async fn seq_control_bodies_consume_sequence_space_without_false_gaps() {
+        let h = SeqHarness::start(0, 20).await;
+        let (a, b) = (payload_frame(b"AAAA"), payload_frame(b"BBBB"));
+        let heartbeat = [0x13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let after_hb = (a.len() + heartbeat.len()) as u32;
+        h.send(0, &a).await;
+        h.send(a.len() as u32, &heartbeat).await;
+        h.send(after_hb, &b).await;
+
+        let acks = h.acks().await;
+        let delivered = h.delivered().await;
+        h.stop().await;
+        assert_eq!(delivered, b"AAAABBBB");
+        assert_eq!(acks.last(), Some(&(after_hb + b.len() as u32)));
+    }
+
+    /// A NACK travels in the header extension, not in the body, so it has no sequence
+    /// range of its own.
+    #[tokio::test]
+    async fn seq_nack_does_not_consume_sequence_space() {
+        let one_hole: &[u8] = &[10, 0, 8, 0, 0, 0, 0, 0, 0, 0x0b, 0x05];
+        let two_holes: &[u8] = &[14, 0, 12, 0, 0, 0, 0, 0, 0, 9, 0, 20, 0, 29, 0];
+        for nack in [one_hole, two_holes] {
+            let h = SeqHarness::start(0, 0).await;
+            let (a, b) = (payload_frame(b"AAAA"), payload_frame(b"BBBB"));
+            let end_a = a.len() as u32;
+            h.send(0, &a).await;
+            h.send_with_flags(end_a, [1, 0], nack).await;
+            assert_eq!(h.acks().await.last(), Some(&end_a));
+
+            h.send(end_a, &b).await;
+            assert_eq!(h.delivered().await, b"AAAABBBB");
+            assert_eq!(h.health.ptcp_malformed.load(Ordering::Relaxed), 0);
+            h.stop().await;
+        }
+    }
+
+    async fn restart_reason(h: SeqHarness) -> ShutdownReason {
+        tokio::time::timeout(Duration::from_secs(2), h.reader)
+            .await
+            .expect("reader should stop")
+            .unwrap();
+        let reason = *h.shutdown_tx.borrow();
+        reason
+    }
+
+    #[tokio::test]
+    async fn seq_unfilled_gap_restarts_the_session_without_skipping() {
+        let h = SeqHarness::start(0, 0).await;
+        let (a, b) = (payload_frame(b"AAAA"), payload_frame(b"BBBB"));
+        h.send(0, &a).await;
+        h.send(2 * a.len() as u32, &b).await;
+        assert_eq!(h.delivered().await, b"AAAA");
+        assert_eq!(h.health.ptcp_gaps.load(Ordering::Relaxed), 1);
+        assert_eq!(h.health.ptcp_gap_missing_bytes.load(Ordering::Relaxed), 16);
+        let health = h.health.clone();
+        assert_eq!(restart_reason(h).await, ShutdownReason::RestartPtcpGap);
+        assert_eq!(health.ptcp_gaps_unrecovered.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn seq_device_reset_and_channel_close_restart_the_session() {
+        let h = SeqHarness::start(0, 0).await;
+        h.send_with_flags(0, [0, 4], &[]).await;
+        assert_eq!(
+            restart_reason(h).await,
+            ShutdownReason::RestartPtcpPeerClosed
+        );
+
+        let h = SeqHarness::start(0, 0).await;
+        h.send(0, &[0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).await;
+        assert_eq!(
+            restart_reason(h).await,
+            ShutdownReason::RestartPtcpPeerClosed
+        );
+    }
+
+    #[tokio::test]
+    async fn seq_malformed_payload_closes_only_its_client() {
+        let h = SeqHarness::start(0, 0).await;
+        let mut bad = payload_frame(b"AAAA");
+        bad[11] = 1; // reserved bytes must be zero
+        h.send(0, &bad).await;
+        assert_eq!(h.acks().await.last(), Some(&(bad.len() as u32)));
+        assert!(h.client.is_aborted());
+        assert_eq!(h.health.ptcp_malformed.load(Ordering::Relaxed), 1);
+        assert_eq!(h.health.forced_client_closes.load(Ordering::Relaxed), 1);
+        assert!(!h.reader.is_finished(), "session must survive");
+        h.stop().await;
+    }
+
+    /// A client that stops reading is disconnected, and never sees a stream with a hole.
+    #[tokio::test]
+    async fn stuck_client_is_disconnected_and_reported_to_the_device() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, peer) = listener.accept().await.unwrap();
+        let (read, write) = server.into_split();
+        let channel = ClientChannel::new();
+        let channels = Arc::new(Mutex::new(HashMap::from([(7, channel.clone())])));
+        let health = Arc::new(HealthCounters::default());
+        let tracker = Arc::new(ResetBurstTracker::new(Duration::from_secs(60), 0));
+        let (_stop_tx, stop_rx) = watch::channel(ShutdownReason::Stop);
+        let (dh_tx, mut dh_rx) = mpsc::channel(8);
+        tokio::spawn(process_reader(
+            read,
+            7,
+            peer,
+            dh_tx,
+            channels.clone(),
+            health.clone(),
+            tracker.clone(),
+            stop_rx.clone(),
+        ));
+        tokio::spawn(process_writer(
+            write,
+            channel,
+            7,
+            peer,
+            channels.clone(),
+            health.clone(),
+            tracker,
+            stop_rx,
+        ));
+
+        let forwarders = Arc::new(Mutex::new(HashMap::new()));
+        let mut sent = Vec::new();
+        for i in 0..2000u32 {
+            let chunk = i.to_be_bytes().repeat(16 * 1024);
+            sent.extend_from_slice(&chunk);
+            send_to_clients(vec![(7, chunk)], &channels, &forwarders, 4, &health).await;
+            if health.forced_client_closes.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(health.forced_client_closes.load(Ordering::Relaxed), 1);
+        let event = tokio::time::timeout(Duration::from_secs(1), dh_rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(event, Some(PTCPEvent::Disconnect(7))));
+
+        let mut got = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut got))
+            .await
+            .expect("connection should be closed");
+        assert!(sent.starts_with(&got), "client saw a stream with a hole");
+    }
+
+    #[tokio::test]
+    async fn graceful_close_wakes_a_waiting_writer() {
+        let channel = ClientChannel::new();
+        let waiting = channel.clone();
+        let (_tx, mut rx) = watch::channel(ShutdownReason::Stop);
+        let task = tokio::spawn(async move { waiting.recv(&mut rx).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        channel.close();
+        let got = tokio::time::timeout(Duration::from_millis(500), task).await;
+        assert_eq!(got.expect("recv should wake up").unwrap(), None);
     }
 
     #[test]

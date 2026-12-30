@@ -65,8 +65,12 @@ pub async fn run_loop<F, Fut>(
                 break;
             }
             restart_reason if restart_reason.is_restart() => {
-                if iteration_duration
-                    >= Duration::from_secs(config.restart_backoff_reset_after_secs)
+                let reset_after_secs = if restart_reason.is_transport_loss() {
+                    config.restart_backoff_loss_reset_after_secs
+                } else {
+                    config.restart_backoff_reset_after_secs
+                };
+                if iteration_duration >= Duration::from_secs(reset_after_secs)
                     && backoff_secs != config.restart_backoff_initial_secs
                 {
                     info!(

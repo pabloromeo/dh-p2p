@@ -513,7 +513,7 @@ Confirmed matching behavior between the SDK and this Rust implementation:
 - Relay setup retry behavior now uses the SDK-style retry cap and bounded setup timeout.
 - Relay cleanup targets `/relay/unbind/{token}`.
 - The PTCP heartbeat payload is the SDK-style 12-byte `0x13` body.
-- PTCP receive cursor and timestamp/echo fields match the observed SDK packet shape more closely than the original counter-based implementation.
+- PTCP acknowledgement, NACK, receive window, retransmission and timestamp echo follow `CPhonyTcp` (see below).
 
 Confirmed missing behavior:
 
@@ -535,9 +535,30 @@ This project has enough initial-handshake pieces to open either relay PTCP or di
 
 Confirmed from `CPhonyTcp::packet`, `CPhonyTcp::parse`, `CPhonyTcp::processReceiver`, and `CPhonyTcp::processSender`.
 
-The SDK's PTCP-like segment logic maintains separate send and receive cursors. On inbound data, `processReceiver` advances its receive cursor from the peer's segment sequence plus payload length, then sends an ACK-only packet using that updated cursor. This matches the Rust implementation's existing behavior in `PTCPSession::recv`, where `recv` is derived from the peer's `sent + body.len()` rather than independently counted from local socket reads.
+`CPhonyTcp` is a fork of libjingle's `PseudoTcp`. An earlier version of this section said that deriving `recv` from the latest packet's `sent + body.len()` matched the SDK. That was wrong: the SDK only does so for in-order data.
 
-The SDK also has a pair of timestamp/echo fields used for RTT/accounting. `CPhonyTcp::packet` writes a current monotonic timestamp into the outgoing segment and writes a stored peer timestamp into the paired field. `processSender` updates that stored peer timestamp from inbound packets. The Rust implementation already echoed the peer field back as `rmid`, but previously generated `lmid` as a simple packet counter. Local experiment: `lmid` now uses session-elapsed milliseconds while preserving `rmid = peer.lmid`.
+Receiver:
+
+- In-order data advances the ACK and releases any held segments that follow. Data past a gap is stored and answered with an ACK that carries a NACK option. Data behind the cursor is discarded and ACKed again.
+- Header byte 12 marks an extension block, byte 13 holds flags (`0x02` SYN, `0x04` reset) and bytes 14-15 are the receive window. This project used to treat those four bytes as a packet ID counting down from `0xFFFF`.
+- The NACK layout is described in the README. The `0a 00 08 ...` packets in the PCAPdroid capture are NACKs with one gap; `0x0a` is the extension length, not a message type.
+- The peer timestamp is stored for echoing only if the segment covers the last ACK sent, so segments past a gap do not update it.
+
+Sender:
+
+- ACKed segments are freed, so data acknowledged by mistake can never be recovered.
+- Segments inside a NACKed range are resent, at most once per min(RTT, 200ms). Without a NACK the first unacknowledged segment is resent after a timeout that starts at 1s and doubles.
+- In-flight data is limited to the smaller of the peer's window and the congestion window.
+
+Confirmed against a real device in relay mode (December 2026), by dropping and reordering packets below the proxy:
+
+- With NACKs, all 33 packets dropped at 1% loss were resent, with a median delay of 100ms (round trip about 80ms). Without them, and with false ACKs, none were.
+- The device obeys the advertised window. At 1000 bytes the throughput fell from about 87 to 18 KB/s and the video was corrupted. At 0 all video stopped, but the device kept answering, so the inactivity watchdog did not fire.
+- Outbound bind and RTSP messages that are lost stay lost unless we resend them. A lost bind left the client waiting until its 10s setup timeout.
+
+Message types (low nibble of the first body byte): `0` data, `1` bind, `2` status, `3` keepalive, `4` channel closed, `7`-`0xb` pause/resume for link switching. The SDK client ignores type `5`. When a local client is slow the SDK stops reading the channel instead of dropping data; this project disconnects that client so that the others keep flowing.
+
+Open: SDK sequence comparisons in the sender are not wrap-safe, so device behaviour past 4 GiB in one session is unknown.
 
 ## Current Implementation Deltas
 

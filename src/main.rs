@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -22,7 +22,7 @@ use crate::{
     accept::{
         allocate_unique_realm_id, schedule_client_setup, AcceptDeps, AcceptLimits, AcceptPipeline,
     },
-    config::{Config, DropPolicy},
+    config::Config,
     fdlog::log_fd_snapshot,
     metrics::{InMemoryMetrics, MetricsHandle},
     process::{dh_reader, dh_writer, ClientChannel, HealthCounters, ResetBurstTracker},
@@ -100,17 +100,10 @@ struct Cli {
     /// Relay mode (experimental)
     #[arg(short, long)]
     relay: bool,
-    /// Jitter buffer duration in milliseconds (0 to disable)
+    /// Delay added to smooth delivery, in milliseconds. Not needed for lost or reordered
+    /// packets, which are always handled (0 to disable)
     #[arg(short = 'b', long, value_name = "ms", default_value = "0")]
     buffer_ms: u64,
-    /// Drop policy for slow clients: block|drop_newest|keep_latest
-    #[arg(
-        short = 'd',
-        long = "drop-policy",
-        value_name = "policy",
-        default_value = "block"
-    )]
-    drop_policy: String,
     /// Health log interval in seconds (0 disables health logging)
     #[arg(
         short = 'H',
@@ -202,12 +195,6 @@ async fn main() {
     config.probe_port = args.probe_port;
     config.max_pending_realm_setups = args.max_pending_realm_setups.max(1);
     config.reset_burst_warn_threshold_per_minute = args.reset_burst_warn_threshold_per_minute;
-    config.drop_policy = match args.drop_policy.as_str() {
-        "block" => DropPolicy::Block,
-        "drop_newest" => DropPolicy::DropNewest,
-        "keep_latest" => DropPolicy::DropOldestKeepLatest,
-        other => panic!("Invalid drop_policy: {}", other),
-    };
     let config = Arc::new(config);
     let metrics: MetricsHandle = Arc::new(InMemoryMetrics::default());
     let probe_state = ProbeState::default();
@@ -436,9 +423,9 @@ async fn run_server_once(
     let reader_shutdown = shutdown_rx.clone();
     let shutdown_tx_reader = shutdown_tx.clone();
     let last_activity_reader = last_activity.clone();
-    let drop_policy = config.drop_policy.clone();
     let channel_capacity = config.channel_capacity;
     let health_reader = health.clone();
+    let gap_timeout = Duration::from_millis(config.gap_timeout_ms);
     let heartbeat_ok_flag = Some(probe_state.heartbeat_ok.clone());
     let reader_handle = tokio::spawn(async move {
         dh_reader(
@@ -449,11 +436,11 @@ async fn run_server_once(
             reader_shutdown,
             shutdown_tx_reader,
             last_activity_reader,
-            drop_policy,
             buffer_ms,
             channel_capacity,
             health_reader,
             heartbeat_ok_flag,
+            gap_timeout,
         )
         .await;
     });
@@ -495,6 +482,7 @@ async fn run_server_once(
     let health_channels = channels2.clone();
     let health_conn_channels = conn_channels2.clone();
     let health_counters = health.clone();
+    let session_started = Instant::now();
     let health_interval_secs = config.health_interval_secs;
     let health_handle = if health_interval_secs == 0 {
         info!("Health logging disabled (interval set to 0)");
@@ -522,8 +510,6 @@ async fn run_server_once(
                             health_counters.packets_to_device.swap(0, Ordering::Relaxed);
                         let proxy_to_client_pkts =
                             health_counters.packets_to_clients.swap(0, Ordering::Relaxed);
-                        let drops_newest = health_counters.drops_newest.swap(0, Ordering::Relaxed);
-                        let drops_oldest = health_counters.drops_oldest.swap(0, Ordering::Relaxed);
                         let interval = health_interval_secs as u64;
                         let device_to_proxy_bps = device_to_proxy_bytes / interval;
                         let client_to_device_bps = client_to_device_bytes / interval;
@@ -548,8 +534,9 @@ async fn run_server_once(
                             health_counters.tcp_peer_resets.swap(0, Ordering::Relaxed);
                         let tcp_peer_reset_bursts =
                             health_counters.tcp_peer_reset_bursts.swap(0, Ordering::Relaxed);
+                        let take = |c: &AtomicU64| c.swap(0, Ordering::Relaxed);
                         info!(
-                            "Health realms={} waiters={} device_to_proxy_bytes={} client_to_device_bytes={} proxy_to_client_bytes={} device_to_proxy_Bps={} client_to_device_Bps={} proxy_to_client_Bps={} device_to_proxy_pkts={} client_to_device_pkts={} proxy_to_client_pkts={} drops_newest={} drops_oldest={} jitter_on={} jitter_in_pkts={} jitter_out_pkts={} jitter_in_bytes={} jitter_out_bytes={} jitter_late_drops={} jitter_max_depth={} tcp_peer_disconnects={} tcp_peer_resets={} tcp_peer_reset_bursts={}",
+                            "Health realms={} waiters={} device_to_proxy_bytes={} client_to_device_bytes={} proxy_to_client_bytes={} device_to_proxy_Bps={} client_to_device_Bps={} proxy_to_client_Bps={} device_to_proxy_pkts={} client_to_device_pkts={} proxy_to_client_pkts={} jitter_on={} jitter_in_pkts={} jitter_out_pkts={} jitter_in_bytes={} jitter_out_bytes={} jitter_late_drops={} jitter_max_depth={} tcp_peer_disconnects={} tcp_peer_resets={} tcp_peer_reset_bursts={} session_age_secs={} ptcp_rx_position={} ptcp_peer_window={} ptcp_gaps={} ptcp_gap_missing_bytes={} ptcp_gaps_unrecovered={} ptcp_reordered={} ptcp_retransmits_received={} ptcp_retransmits_sent={} ptcp_malformed={} forced_client_closes={}",
                             realms,
                             waiters,
                             device_to_proxy_bytes,
@@ -561,8 +548,6 @@ async fn run_server_once(
                             device_to_proxy_pkts,
                             client_to_device_pkts,
                             proxy_to_client_pkts,
-                            drops_newest,
-                            drops_oldest,
                             health_counters.jitter_enabled.load(Ordering::Relaxed),
                             jitter_in_pkts,
                             jitter_out_pkts,
@@ -573,6 +558,17 @@ async fn run_server_once(
                             tcp_peer_disconnects,
                             tcp_peer_resets,
                             tcp_peer_reset_bursts,
+                            session_started.elapsed().as_secs(),
+                            health_counters.ptcp_rx_position.load(Ordering::Relaxed),
+                            health_counters.ptcp_peer_window.load(Ordering::Relaxed),
+                            take(&health_counters.ptcp_gaps),
+                            take(&health_counters.ptcp_gap_missing_bytes),
+                            take(&health_counters.ptcp_gaps_unrecovered),
+                            take(&health_counters.ptcp_reordered),
+                            take(&health_counters.ptcp_retransmits_received),
+                            take(&health_counters.ptcp_retransmits_sent),
+                            take(&health_counters.ptcp_malformed),
+                            take(&health_counters.forced_client_closes),
                         );
                     }
                     _ = health_shutdown.changed() => break,
@@ -582,8 +578,8 @@ async fn run_server_once(
     };
 
     info!(
-        "Ready to accept TCP clients on {}:{} (remote_port={}, buffer_ms={}, drop_policy={:?})",
-        bind_address, bind_port, remote_port, buffer_ms, config.drop_policy
+        "Ready to accept TCP clients on {}:{} (remote_port={}, buffer_ms={})",
+        bind_address, bind_port, remote_port, buffer_ms
     );
     if remote_port == 554 {
         info!(

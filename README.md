@@ -50,9 +50,7 @@ Options:
   -r, --relay
           Relay mode (experimental)
   -b, --buffer-ms <ms>
-          Jitter buffer duration in milliseconds (0 to disable). Default: 0
-  -d, --drop-policy <policy>
-          Drop policy for slow clients: block|drop_newest|keep_latest (default: block)
+          Delay added to smooth delivery, in milliseconds (0 to disable). Default: 0
   -H, --health-interval-secs <secs>
           Interval for periodic health logs (default: 60)
       --heartbeat-interval-secs <secs>
@@ -91,28 +89,13 @@ The default is `5 * 2 + 0 = 10` seconds. The 5-second heartbeat cadence is an SD
 
 ### Jitter Buffer
 
-Since the Dahua P2P protocol uses UDP, packets may arrive out of order. The optional jitter buffer (`-b`) helps smooth out video streaming by:
+Lost and reordered packets are always handled by the PTCP layer: data after a gap is held, the device is asked to resend what is missing, and the session is restarted if a gap is not filled within 5 seconds. The optional jitter buffer (`-b`) runs after that and only smooths delivery, by delaying data for the specified duration (in milliseconds).
 
-- Buffering incoming packets for the specified duration (in milliseconds)
-- Releasing them in the correct sequence order
-- Dropping late packets that arrive after the buffer window
+Leave it at 0 for Frigate or any other consumer that does its own buffering: `-b` adds its full value as latency and is not needed for reliability.
 
-**Usage:**
-```bash
-# No buffering (default, direct passthrough)
-./dh-p2p YOUR_SERIAL
+### Slow clients
 
-# 100ms buffer - good for most networks
-./dh-p2p YOUR_SERIAL -b 100
-
-# 200ms buffer - for higher latency/jitter networks
-./dh-p2p YOUR_SERIAL -b 200
-```
-
-**Tradeoffs:**
-- Longer buffer = better reordering, but adds latency to all packets
-- Shorter buffer = lower latency, but smaller reordering window
-- For typical video streaming, 50-200ms is usually sufficient
+Data is never skipped for a client that falls behind, because that would corrupt its RTSP stream until it reconnects. A client that accepts no data for 5 seconds, or that falls about 1000 packets behind, is disconnected instead. Other clients are not affected. These disconnects are counted as `forced_client_closes` in the health log.
 
 ### Graceful shutdown
 
@@ -296,7 +279,7 @@ The PTCP packet header is a fixed 24-byte structure, as outlined below:
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |                             recv                              |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                             pid                               |
+|      ext      |     flags     |            window             |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |                             lmid                              |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -305,10 +288,15 @@ The PTCP packet header is a fixed 24-byte structure, as outlined below:
 ```
 
 - `magic`: A constant value, `PTCP`.
-- `sent` and `recv`: Track the number of bytes sent and received, respectively.
-- `pid`: The Packet ID.
-- `lmid`: The Local ID.
-- `rmid`: The Local ID of previously received packet.
+- `sent`: Sequence number of the first body byte. Every non-empty body uses sequence space, not just TCP data.
+- `recv`: Cumulative ACK, the next byte expected. The peer discards everything before it, so it must never cover a gap.
+- `ext`: Non-zero if an extension block sits between the header and the body.
+- `flags`: `0x02` for SYN, `0x04` for reset.
+- `window`: Bytes the sender of this packet can still receive. The device limits its sending rate to this value.
+- `lmid`: The sender's clock in milliseconds.
+- `rmid`: Echo of the peer's `lmid`, used to measure round trips.
+
+The extension block is one length byte followed by `[kind, len, data]` options. Kind `0` is a NACK: the ACK as a little-endian `u32`, then a pair of little-endian `u16` offsets from it (first and last missing byte) per gap. Extensions use no sequence space.
 
 ### PTCP packet body
 

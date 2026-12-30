@@ -5,16 +5,24 @@ pub enum ShutdownReason {
     RestartWatchdog,
     RestartPtcpSendRefused,
     RestartPtcpReadFatal,
+    /// Inbound bytes were lost and the device did not resend them in time
+    RestartPtcpGap,
+    /// The device stopped acknowledging outbound data
+    RestartPtcpSendStalled,
+    /// The device ended the session
+    RestartPtcpPeerClosed,
 }
 
 impl ShutdownReason {
     pub fn is_restart(self) -> bool {
+        self != ShutdownReason::Stop
+    }
+
+    /// Transport failures that may come straight back after a reconnect on a bad path.
+    pub fn is_transport_loss(self) -> bool {
         matches!(
             self,
-            ShutdownReason::Restart
-                | ShutdownReason::RestartWatchdog
-                | ShutdownReason::RestartPtcpSendRefused
-                | ShutdownReason::RestartPtcpReadFatal
+            ShutdownReason::RestartPtcpGap | ShutdownReason::RestartPtcpSendStalled
         )
     }
 

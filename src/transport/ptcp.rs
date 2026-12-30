@@ -2,9 +2,33 @@
 use async_trait::async_trait;
 use log::trace;
 use std::cmp;
+use std::collections::VecDeque;
 use std::io;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
+
+use super::reassembly::Reassembler;
+
+/// Receive window we advertise. Inbound data is consumed as soon as it arrives, so the
+/// window is always fully open. The device throttles itself to this value.
+const RECV_WINDOW: u32 = 0xFFFF;
+/// Header byte 12: a SACK/NACK option block precedes the body.
+const FLAG_EXTENSION: u32 = 0x0100_0000;
+/// Header byte 13: connection setup.
+const FLAG_CONTROL: u32 = 0x0002_0000;
+/// Header byte 13: the peer dropped the session.
+const FLAG_RESET: u32 = 0x0004_0000;
+/// Extension option carrying the missing ranges.
+const OPTION_NACK: u8 = 0;
+const MAX_NACK_RANGES: usize = 16;
+
+/// Pause between repeated NACKs, and between resends of the same outbound body. The SDK
+/// also refuses to resend a segment more often than every 200ms.
+const RESEND_INTERVAL: Duration = Duration::from_millis(200);
+const RTO_INITIAL: Duration = Duration::from_secs(1);
+const RTO_MAX: Duration = Duration::from_secs(8);
+/// Give up on the session when the device has not acknowledged a body for this long.
+const SEND_STALL_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub enum PTCPEvent {
     Heartbeat,
@@ -28,13 +52,33 @@ pub enum PTCPBody {
     Empty,
 }
 
-pub struct PTCPPacket {
-    pub sent: u32,
+/// Fields common to every PTCP packet. The transport is a fork of libjingle's
+/// `PseudoTcp`, which is where the meaning of these fields comes from.
+#[derive(Clone, Debug, Default)]
+struct PTCPHeader {
+    sent: u32,
     recv: u32,
-    pid: u32,
+    /// Flags in the high half, receive window in the low half.
+    flags_window: u32,
+    /// Sender's millisecond clock.
     lmid: u32,
+    /// Echo of the peer's `lmid`, used by the peer to measure round trips.
     rmid: u32,
+    /// Missing ranges as inclusive offsets from `recv`.
+    nack: Vec<(u16, u16)>,
+}
+
+pub struct PTCPPacket {
+    header: PTCPHeader,
+    /// Sequence space used by the body, as seen on the wire.
+    wire_len: usize,
     pub body: PTCPBody,
+}
+
+/// A received packet whose body has not been interpreted yet.
+pub struct PTCPSegment {
+    header: PTCPHeader,
+    body: Vec<u8>,
 }
 
 impl PTCPPayload {
@@ -138,8 +182,8 @@ impl std::fmt::Debug for PTCPPacket {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "PTCPPacket {{ sent: {}, recv: {}, pid: 0x{:08x}, lmid: 0x{:08x}, rmid: 0x{:08x}, body: {:?} }}",
-            self.sent, self.recv, self.pid, self.lmid, self.rmid, self.body
+            "PTCPPacket {{ {:?}, body: {:?} }}",
+            self.header, self.body
         )
     }
 }
@@ -172,7 +216,18 @@ impl PTCPBody {
         Some((realm, status))
     }
 
-    fn parse(data: &[u8]) -> Result<PTCPBody, PTCPReadError> {
+    /// Length of the message at the start of `data`. Only payloads carry a length; every
+    /// other message fills its whole body.
+    pub fn message_len(data: &[u8]) -> usize {
+        match data {
+            [0x10, _, hi, lo, ..] => {
+                cmp::min(12 + u16::from_be_bytes([*hi, *lo]) as usize, data.len())
+            }
+            _ => data.len(),
+        }
+    }
+
+    pub fn parse(data: &[u8]) -> Result<PTCPBody, PTCPReadError> {
         if data.len() == 0 {
             return Ok(PTCPBody::Empty);
         }
@@ -241,74 +296,118 @@ impl PTCPBody {
             PTCPBody::Empty => Vec::new(),
         }
     }
-
-    fn len(&self) -> usize {
-        match self {
-            PTCPBody::Sync => 4,
-            PTCPBody::Command(data) => data.len(),
-            PTCPBody::Payload(payload) => payload.data.len() + 12,
-            PTCPBody::Bind(_, _) => 20,
-            PTCPBody::Status(_, status) => status.len() + 12,
-            PTCPBody::Heartbeat => 12,
-            PTCPBody::Empty => 0,
-        }
-    }
 }
 
-impl PTCPPacket {
+impl PTCPSegment {
+    pub fn seq(&self) -> u32 {
+        self.header.sent
+    }
+
     pub fn body_len(&self) -> usize {
         self.body.len()
     }
 
-    pub fn recv_after_body(&self) -> u32 {
-        self.sent.wrapping_add(self.body.len() as u32)
+    /// The window the device is willing to receive.
+    pub fn peer_window(&self) -> u16 {
+        self.header.flags_window as u16
     }
 
-    fn parse(data: &[u8]) -> Result<PTCPPacket, PTCPReadError> {
+    pub fn parse(data: &[u8]) -> Result<PTCPSegment, PTCPReadError> {
         if data.len() < 24 {
             return Err(PTCPReadError::Malformed(format!(
                 "invalid packet: expected at least 24 bytes, got {}",
                 data.len()
             )));
         }
-
-        let magic = &data[0..4];
-
-        if magic != b"PTCP" {
+        if &data[0..4] != b"PTCP" {
             return Err(PTCPReadError::Malformed(format!(
                 "invalid packet magic: expected PTCP, got {:02x?}",
-                magic
+                &data[0..4]
             )));
         }
 
-        let sent = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-        let recv = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
-        let pid = u32::from_be_bytes([data[12], data[13], data[14], data[15]]);
-        let lmid = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
-        let rmid = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
-        let body = PTCPBody::parse(&data[24..])?;
+        let word = |at: usize| u32::from_be_bytes(data[at..at + 4].try_into().unwrap());
+        let mut header = PTCPHeader {
+            sent: word(4),
+            recv: word(8),
+            flags_window: word(12),
+            lmid: word(16),
+            rmid: word(20),
+            nack: Vec::new(),
+        };
 
+        let mut body = &data[24..];
+        if header.flags_window & 0xFF00_0000 != 0 && !body.is_empty() {
+            let len = body[0] as usize;
+            let Some(options) = body.get(1..1 + len) else {
+                return Err(PTCPReadError::Malformed(format!(
+                    "invalid extension: length {} exceeds packet",
+                    len
+                )));
+            };
+            header.nack = parse_nack(options)?;
+            body = &body[1 + len..];
+        }
+
+        Ok(PTCPSegment {
+            header,
+            body: body.to_vec(),
+        })
+    }
+}
+
+fn parse_nack(mut options: &[u8]) -> Result<Vec<(u16, u16)>, PTCPReadError> {
+    let mut ranges = Vec::new();
+    while let [kind, len, rest @ ..] = options {
+        let Some(data) = rest.get(..*len as usize) else {
+            return Err(PTCPReadError::Malformed(
+                "invalid extension: truncated option".to_string(),
+            ));
+        };
+        if *kind == OPTION_NACK && data.len() >= 4 {
+            // The first four bytes repeat the ACK. Unlike the header, options are
+            // little-endian.
+            ranges.extend(data[4..].chunks_exact(4).map(|r| {
+                (
+                    u16::from_le_bytes([r[0], r[1]]),
+                    u16::from_le_bytes([r[2], r[3]]),
+                )
+            }));
+        }
+        options = &rest[*len as usize..];
+    }
+    Ok(ranges)
+}
+
+impl PTCPPacket {
+    #[cfg(test)]
+    pub fn parse(data: &[u8]) -> Result<PTCPPacket, PTCPReadError> {
+        let segment = PTCPSegment::parse(data)?;
         Ok(PTCPPacket {
-            sent,
-            recv,
-            pid,
-            lmid,
-            rmid,
-            body,
+            wire_len: segment.body.len(),
+            body: PTCPBody::parse(&segment.body)?,
+            header: segment.header,
         })
     }
 
     fn serialize(&self) -> Vec<u8> {
-        [
-            b"PTCP".to_vec(),
-            self.sent.to_be_bytes().to_vec(),
-            self.recv.to_be_bytes().to_vec(),
-            self.pid.to_be_bytes().to_vec(),
-            self.lmid.to_be_bytes().to_vec(),
-            self.rmid.to_be_bytes().to_vec(),
-            self.body.serialize(),
-        ]
-        .concat()
+        let h = &self.header;
+        let mut out = b"PTCP".to_vec();
+        for word in [h.sent, h.recv, h.flags_window, h.lmid, h.rmid] {
+            out.extend_from_slice(&word.to_be_bytes());
+        }
+        if !h.nack.is_empty() {
+            out[12] = (FLAG_EXTENSION >> 24) as u8;
+            let option_len = 4 + 4 * h.nack.len() as u8;
+            out.extend_from_slice(&[option_len + 2, OPTION_NACK, option_len]);
+            out.extend_from_slice(&h.recv.to_le_bytes());
+            for (lo, hi) in &h.nack {
+                out.extend_from_slice(&lo.to_le_bytes());
+                out.extend_from_slice(&hi.to_le_bytes());
+            }
+        }
+        out.extend_from_slice(&self.body.serialize());
+        out
     }
 
     fn try_print_data(&self) {
@@ -320,22 +419,85 @@ impl PTCPPacket {
     }
 }
 
+/// An outbound body the device has not acknowledged yet.
+struct Unacked {
+    seq: u32,
+    body: Vec<u8>,
+    first_sent: Instant,
+    last_sent: Instant,
+}
+
+/// What a received segment means for the caller.
+#[derive(Default)]
+pub struct Inbound {
+    /// Bodies that are now in order.
+    pub ready: Vec<(u32, Vec<u8>)>,
+    /// Packets to send right away: an ACK and any requested retransmissions.
+    pub replies: Vec<PTCPPacket>,
+    /// Size of the gap this segment revealed.
+    pub gap_opened: Option<u64>,
+    /// The device resent data (as opposed to the network reordering it).
+    pub retransmit: bool,
+    pub reordered: bool,
+    pub discarded: bool,
+    /// Outbound bodies among `replies` that were sent before.
+    pub resent: u64,
+    /// The device dropped the session.
+    pub peer_reset: bool,
+}
+
+/// Result of the periodic timers.
+#[derive(Default)]
+pub struct TimerActions {
+    pub packets: Vec<PTCPPacket>,
+    pub resent: u64,
+    /// How long delivery has been blocked by the current gap, and the bytes known missing.
+    pub gap: Option<(Duration, u64)>,
+    /// The device stopped acknowledging what we send.
+    pub send_stalled: bool,
+}
+
 pub struct PTCPSession {
     sent: u32,
-    recv: u32,
-    count: u32,
+    rx: Reassembler,
     started_at: Instant,
     rmid: u32,
+    last_ack_sent: u32,
+    /// Sender clock of the segment that revealed the current gap. Data that fills the gap
+    /// with a later clock was sent again rather than reordered.
+    gap_clock: u32,
+    last_nack: Instant,
+    unacked: VecDeque<Unacked>,
+    rto: Duration,
+}
+
+/// `a <= b` in sequence space.
+fn seq_le(a: u32, b: u32) -> bool {
+    b.wrapping_sub(a) as i32 >= 0
 }
 
 impl PTCPSession {
     pub fn new() -> PTCPSession {
+        let now = Instant::now();
         PTCPSession {
             sent: 0,
-            recv: 0,
-            count: 0,
-            started_at: Instant::now(),
+            rx: Reassembler::new(0),
+            started_at: now,
             rmid: 0,
+            last_ack_sent: 0,
+            gap_clock: 0,
+            last_nack: now,
+            unacked: VecDeque::new(),
+            rto: RTO_INITIAL,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_recv_cursor(recv: u32) -> PTCPSession {
+        PTCPSession {
+            rx: Reassembler::new(recv),
+            last_ack_sent: recv,
+            ..PTCPSession::new()
         }
     }
 
@@ -343,41 +505,159 @@ impl PTCPSession {
         (self.started_at.elapsed().as_millis() & u32::MAX as u128) as u32
     }
 
-    pub fn send(&mut self, body: PTCPBody) -> PTCPPacket {
-        let sent = self.sent;
-        let recv = self.recv;
-        // pid counts down from 0xFFFF, wrapping around every 65536 messages
-        // Use modular arithmetic to prevent underflow when count > 0xFFFF
-        let pid = match body {
-            PTCPBody::Sync => 0x0002FFFF,
-            _ => 0x0000FFFF - (self.count & 0xFFFF),
+    fn packet(&mut self, seq: u32, wire_len: usize, body: PTCPBody) -> PTCPPacket {
+        self.last_ack_sent = self.rx.cursor();
+        let control = match body {
+            PTCPBody::Sync => FLAG_CONTROL,
+            _ => 0,
         };
-        let lmid = self.lmid();
-        let rmid = self.rmid;
-
-        self.sent = self.sent.wrapping_add(body.len() as u32);
-
-        self.count = self.count.wrapping_add(match body {
-            PTCPBody::Sync => 0,
-            PTCPBody::Empty => 0,
-            _ => 1,
-        });
-
         PTCPPacket {
-            sent,
-            recv,
-            pid,
-            lmid,
-            rmid,
+            header: PTCPHeader {
+                sent: seq,
+                recv: self.last_ack_sent,
+                flags_window: control | RECV_WINDOW,
+                lmid: self.lmid(),
+                rmid: self.rmid,
+                nack: Vec::new(),
+            },
+            wire_len,
             body,
         }
     }
 
-    pub fn recv(&mut self, packet: PTCPPacket) -> PTCPPacket {
-        self.recv = packet.recv_after_body();
-        self.rmid = packet.lmid;
+    pub fn send(&mut self, body: PTCPBody) -> PTCPPacket {
+        let seq = self.sent;
+        let bytes = body.serialize();
+        let wire_len = bytes.len();
+        self.sent = seq.wrapping_add(wire_len as u32);
+        // The handshake fails by timeout, so only bodies sent after it need resending.
+        if wire_len > 0 && !matches!(body, PTCPBody::Sync) {
+            let now = Instant::now();
+            self.unacked.push_back(Unacked {
+                seq,
+                body: bytes,
+                first_sent: now,
+                last_sent: now,
+            });
+        }
+        self.packet(seq, wire_len, body)
+    }
 
+    /// Cumulative ACK, naming the missing ranges when there is a gap.
+    fn ack(&mut self) -> PTCPPacket {
+        let mut packet = self.packet(self.sent, 0, PTCPBody::Empty);
+        packet.header.nack = self.rx.missing(MAX_NACK_RANGES);
         packet
+    }
+
+    fn resend(&mut self, index: usize, now: Instant) -> PTCPPacket {
+        let entry = &mut self.unacked[index];
+        entry.last_sent = now;
+        let (seq, body) = (entry.seq, entry.body.clone());
+        self.packet(seq, body.len(), PTCPBody::Command(body))
+    }
+
+    /// Lockstep receive used by the handshake.
+    pub fn recv(&mut self, packet: PTCPPacket) -> PTCPPacket {
+        self.note_header(&packet.header, packet.wire_len);
+        self.rx.skip_in_order(packet.header.sent, packet.wire_len);
+        packet
+    }
+
+    /// Echo the peer's clock only for the segment that starts at our last ACK. Echoing a
+    /// later one while a gap is open would make the peer measure wrong round trips.
+    fn note_header(&mut self, header: &PTCPHeader, wire_len: usize) {
+        let offset = self.last_ack_sent.wrapping_sub(header.sent);
+        if (offset as usize) < wire_len {
+            self.rmid = header.lmid;
+        }
+
+        // Ignore ACKs for data we never sent.
+        if !seq_le(header.recv, self.sent) {
+            return;
+        }
+        while let Some(first) = self.unacked.front() {
+            let end = first.seq.wrapping_add(first.body.len() as u32);
+            if !seq_le(end, header.recv) {
+                break;
+            }
+            self.unacked.pop_front();
+            self.rto = RTO_INITIAL;
+        }
+    }
+
+    pub fn on_segment(&mut self, segment: PTCPSegment, now: Instant) -> Inbound {
+        let PTCPSegment { header, body } = segment;
+        let mut inbound = Inbound {
+            peer_reset: header.flags_window & FLAG_RESET != 0,
+            ..Inbound::default()
+        };
+        self.note_header(&header, body.len());
+
+        for (lo, hi) in &header.nack {
+            let lo = header.recv.wrapping_add(u32::from(*lo));
+            let end = header.recv.wrapping_add(u32::from(*hi)).wrapping_add(1);
+            for i in 0..self.unacked.len() {
+                let u = &self.unacked[i];
+                if seq_le(lo, u.seq)
+                    && seq_le(u.seq.wrapping_add(u.body.len() as u32), end)
+                    && now.duration_since(u.last_sent) >= RESEND_INTERVAL
+                {
+                    inbound.replies.push(self.resend(i, now));
+                    inbound.resent += 1;
+                }
+            }
+        }
+
+        if body.is_empty() {
+            return inbound;
+        }
+        let had_gap = self.rx.gap_since().is_some();
+        let arrival = self.rx.insert(header.sent, body, now);
+        if !had_gap && self.rx.gap_since().is_some() {
+            self.gap_clock = header.lmid;
+        }
+        let sent_later = header.lmid.wrapping_sub(self.gap_clock) as i32 > 0;
+        inbound.retransmit = arrival.duplicate || (arrival.filled_gap && sent_later);
+        inbound.reordered = arrival.filled_gap && !sent_later;
+        inbound.gap_opened = arrival.gap_opened;
+        inbound.discarded = arrival.discarded;
+        inbound.ready = arrival.ready;
+
+        if self.rx.gap_since().is_some() {
+            self.last_nack = now;
+        }
+        let ack = self.ack();
+        inbound.replies.push(ack);
+        inbound
+    }
+
+    /// Repeat NACKs while a gap is open and resend what the device has not acknowledged.
+    pub fn on_timer(&mut self, now: Instant) -> TimerActions {
+        let mut actions = TimerActions::default();
+        if let Some(since) = self.rx.gap_since() {
+            let missing = self
+                .rx
+                .missing(usize::MAX)
+                .iter()
+                .map(|(lo, hi)| u64::from(hi - lo) + 1)
+                .sum();
+            actions.gap = Some((now.saturating_duration_since(since), missing));
+            if now.saturating_duration_since(self.last_nack) >= RESEND_INTERVAL {
+                self.last_nack = now;
+                actions.packets.push(self.ack());
+            }
+        }
+        if let Some(first) = self.unacked.front() {
+            actions.send_stalled =
+                now.saturating_duration_since(first.first_sent) >= SEND_STALL_TIMEOUT;
+            if now.saturating_duration_since(first.last_sent) >= self.rto {
+                self.rto = (self.rto * 2).min(RTO_MAX);
+                actions.packets.push(self.resend(0, now));
+                actions.resent += 1;
+            }
+        }
+        actions
     }
 }
 
@@ -444,6 +724,9 @@ pub trait PTCP {
     /// Read a PTCP packet from the socket.
     /// Returns Ok(packet) on success, Err on IO error or malformed packet.
     async fn ptcp_read(&self) -> Result<PTCPPacket, PTCPReadError>;
+    /// Like `ptcp_read`, but leaves the body uninterpreted so that it can be put in order
+    /// first.
+    async fn ptcp_read_segment(&self) -> Result<PTCPSegment, PTCPReadError>;
 }
 
 #[async_trait]
@@ -462,7 +745,7 @@ impl PTCP for UdpSocket {
         self.send(&packet).await.map(|_| ())
     }
 
-    async fn ptcp_read(&self) -> Result<PTCPPacket, PTCPReadError> {
+    async fn ptcp_read_segment(&self) -> Result<PTCPSegment, PTCPReadError> {
         if let Ok(peer) = self.peer_addr() {
             trace!("### {}", peer);
         } else {
@@ -495,25 +778,17 @@ impl PTCP for UdpSocket {
             }
         };
 
-        if n < 24 {
-            let msg = format!("undersized packet ({} bytes)", n);
-            log::warn!("PTCP: {}", msg);
-            return Err(PTCPReadError::Malformed(msg));
-        }
+        PTCPSegment::parse(&buf[0..n])
+    }
 
-        if &buf[0..4] != b"PTCP" {
-            let msg = "invalid magic in packet".to_string();
-            log::warn!("PTCP: {}", msg);
-            return Err(PTCPReadError::Malformed(msg));
-        }
-
-        let packet = PTCPPacket::parse(&buf[0..n])?;
-        if let Ok(peer) = self.peer_addr() {
-            trace!("<<< {} {:?}", peer, packet.body);
-        } else {
-            trace!("<<< <unconnected> {:?}", packet.body);
-        }
-        trace!("{:?}", packet);
+    async fn ptcp_read(&self) -> Result<PTCPPacket, PTCPReadError> {
+        let segment = self.ptcp_read_segment().await?;
+        let packet = PTCPPacket {
+            wire_len: segment.body.len(),
+            body: PTCPBody::parse(&segment.body)?,
+            header: segment.header,
+        };
+        trace!("<<< {:?}", packet);
         packet.try_print_data();
         trace!("---");
 
@@ -527,85 +802,127 @@ mod tests {
     use rand::{rngs::StdRng, Rng, SeedableRng};
     use std::panic;
 
+    /// The low half of the flags/window word is the receive window, which the device obeys.
     #[test]
-    fn test_pid_calculation_normal() {
+    fn advertised_window_does_not_shrink_with_messages_sent() {
         let mut session = PTCPSession::new();
+        assert_eq!(session.send(PTCPBody::Sync).header.flags_window, 0x0002FFFF);
+        for _ in 0..70_000 {
+            let packet = session.send(PTCPBody::Heartbeat);
+            assert_eq!(packet.header.flags_window, 0x0000FFFF);
+            session.unacked.clear();
+        }
+        assert_eq!(
+            session.send(PTCPBody::Empty).header.flags_window,
+            0x0000FFFF
+        );
+    }
 
-        // First message: count=0, pid = 0xFFFF - 0 = 65535
-        let packet = session.send(PTCPBody::Heartbeat);
-        assert_eq!(packet.pid, 0x0000FFFF);
+    fn segment(seq: u32, ack: u32, lmid: u32, body: &[u8]) -> PTCPSegment {
+        PTCPSegment {
+            header: PTCPHeader {
+                sent: seq,
+                recv: ack,
+                lmid,
+                ..PTCPHeader::default()
+            },
+            body: body.to_vec(),
+        }
+    }
 
-        // Second message: count=1, pid = 0xFFFF - 1 = 65534
-        let packet = session.send(PTCPBody::Heartbeat);
-        assert_eq!(packet.pid, 0x0000FFFE);
+    /// Byte-for-byte the form captured from EasyViewer: one hole of 1292 bytes.
+    #[test]
+    fn nack_matches_sdk_encoding_and_round_trips() {
+        let mut session = PTCPSession::with_recv_cursor(0x01020304);
+        let inbound = session.on_segment(
+            segment(0x01020304 + 1292, 0, 0, &[0x13; 12]),
+            Instant::now(),
+        );
+        assert_eq!(inbound.gap_opened, Some(1292));
+        let wire = inbound.replies[0].serialize();
+        assert_eq!(wire[12], 1, "extension flag");
+        assert_eq!(
+            wire[24..],
+            [0x0a, 0x00, 0x08, 0x04, 0x03, 0x02, 0x01, 0x00, 0x00, 0x0b, 0x05]
+        );
+        let parsed = PTCPSegment::parse(&wire).unwrap();
+        assert_eq!(parsed.header.nack, vec![(0, 1291)]);
+        assert_eq!(parsed.body_len(), 0);
     }
 
     #[test]
-    fn test_pid_calculation_at_boundary() {
-        let mut session = PTCPSession::new();
-        // Manually set count to 65534 (just before wrap boundary)
-        session.count = 65534;
+    fn extension_is_separated_from_the_body() {
+        let mut wire = PTCPSession::new().send(PTCPBody::Empty).serialize();
+        wire[12] = 1;
+        wire.extend_from_slice(&[14, 0, 12, 0, 0, 0, 0, 1, 0, 2, 0, 9, 0, 9, 0]);
+        wire.extend_from_slice(&[0x13; 12]);
+        let parsed = PTCPSegment::parse(&wire).unwrap();
+        assert_eq!(parsed.header.nack, vec![(1, 2), (9, 9)]);
+        assert_eq!(parsed.body, [0x13; 12]);
 
-        // count=65534, pid = 0xFFFF - 65534 = 1
-        let packet = session.send(PTCPBody::Heartbeat);
-        assert_eq!(packet.pid, 1);
-
-        // count=65535, pid = 0xFFFF - 65535 = 0
-        let packet = session.send(PTCPBody::Heartbeat);
-        assert_eq!(packet.pid, 0);
-
-        // count=65536, pid = 0xFFFF - (65536 & 0xFFFF) = 0xFFFF - 0 = 65535
-        // This would have been 0xFFFFFFFF without the fix!
-        let packet = session.send(PTCPBody::Heartbeat);
-        assert_eq!(packet.pid, 0x0000FFFF);
-
-        // count=65537, pid = 0xFFFF - (65537 & 0xFFFF) = 0xFFFF - 1 = 65534
-        let packet = session.send(PTCPBody::Heartbeat);
-        assert_eq!(packet.pid, 0x0000FFFE);
+        wire.truncate(30);
+        assert!(PTCPSegment::parse(&wire).is_err(), "truncated extension");
     }
 
     #[test]
-    fn test_pid_calculation_large_count() {
+    fn unacked_bodies_are_resent_until_acknowledged() {
         let mut session = PTCPSession::new();
-        // Set count to a very large value (multiple wraparounds)
-        session.count = 200000; // = 3 * 65536 + 3392
+        let original = session.send(PTCPBody::Heartbeat).serialize();
+        let t0 = Instant::now();
+        assert!(session.on_timer(t0).packets.is_empty());
 
-        // pid = 0xFFFF - (200000 & 0xFFFF) = 0xFFFF - 3392 = 62143
-        let packet = session.send(PTCPBody::Heartbeat);
-        assert_eq!(packet.pid, 0x0000FFFF - 3392);
-        assert!(packet.pid <= 0xFFFF, "pid should be in 16-bit range");
+        let first = session.on_timer(t0 + RTO_INITIAL);
+        assert_eq!(first.resent, 1);
+        let resent = first.packets[0].serialize();
+        assert_eq!(resent[4..8], original[4..8], "same sequence number");
+        assert_eq!(resent[24..], original[24..], "same body");
+        assert!(
+            session.on_timer(t0 + RTO_INITIAL * 2).packets.is_empty(),
+            "timeout doubles"
+        );
+        assert!(session.on_timer(t0 + SEND_STALL_TIMEOUT).send_stalled);
+
+        session.on_segment(segment(0, 12, 0, &[]), t0);
+        let idle = session.on_timer(t0 + SEND_STALL_TIMEOUT * 2);
+        assert!(idle.packets.is_empty() && !idle.send_stalled);
     }
 
     #[test]
-    fn test_pid_sync_special_case() {
+    fn device_nack_resends_only_the_missing_body() {
         let mut session = PTCPSession::new();
-
-        // Sync packets have a special pid value
-        let packet = session.send(PTCPBody::Sync);
-        assert_eq!(packet.pid, 0x0002FFFF);
-
-        // Sync doesn't increment count
-        assert_eq!(session.count, 0);
+        for _ in 0..3 {
+            session.send(PTCPBody::Heartbeat);
+        }
+        let mut nack = segment(0, 12, 0, &[]);
+        nack.header.nack = vec![(0, 11)];
+        let inbound = session.on_segment(nack, Instant::now() + RESEND_INTERVAL);
+        assert_eq!(inbound.resent, 1);
+        assert_eq!(inbound.replies[0].header.sent, 12);
     }
 
     #[test]
-    fn test_pid_empty_doesnt_increment_count() {
+    fn clock_echo_ignores_segments_past_a_gap() {
+        let now = Instant::now();
         let mut session = PTCPSession::new();
+        session.on_segment(segment(0, 0, 100, &[0x13; 12]), now);
+        assert_eq!(session.rmid, 100);
+        let ahead = session.on_segment(segment(24, 0, 200, &[0x13; 12]), now);
+        assert_eq!(ahead.replies[0].header.rmid, 100);
+        let fill = session.on_segment(segment(12, 0, 300, &[0x13; 12]), now);
+        assert_eq!(fill.replies[0].header.rmid, 300);
+        assert!(fill.retransmit && !fill.reordered);
+        assert_eq!(fill.ready.len(), 2);
+    }
 
-        // Send a regular message first
-        session.send(PTCPBody::Heartbeat);
-        assert_eq!(session.count, 1);
-
-        // Empty packets don't increment count
-        session.send(PTCPBody::Empty);
-        assert_eq!(session.count, 1);
-
-        session.send(PTCPBody::Empty);
-        assert_eq!(session.count, 1);
-
-        // But regular messages do
-        session.send(PTCPBody::Heartbeat);
-        assert_eq!(session.count, 2);
+    #[test]
+    fn peer_reset_is_reported() {
+        let mut reset = segment(0, 0, 0, &[]);
+        reset.header.flags_window = FLAG_RESET;
+        assert!(
+            PTCPSession::new()
+                .on_segment(reset, Instant::now())
+                .peer_reset
+        );
     }
 
     #[test]
@@ -614,11 +931,11 @@ mod tests {
 
         // Heartbeat body is 12 bytes
         let packet = session.send(PTCPBody::Heartbeat);
-        assert_eq!(packet.sent, 0); // First packet starts at 0
+        assert_eq!(packet.header.sent, 0); // First packet starts at 0
         assert_eq!(session.sent, 12); // After sending, sent = 12
 
         let packet = session.send(PTCPBody::Heartbeat);
-        assert_eq!(packet.sent, 12); // Second packet starts at 12
+        assert_eq!(packet.header.sent, 12); // Second packet starts at 12
         assert_eq!(session.sent, 24); // After sending, sent = 24
     }
 
@@ -629,25 +946,23 @@ mod tests {
 
         let packet = session.send(PTCPBody::Heartbeat);
 
-        assert_eq!(packet.sent, u32::MAX - 5);
+        assert_eq!(packet.header.sent, u32::MAX - 5);
         assert_eq!(session.sent, 6);
     }
 
     #[test]
     fn test_session_recv_wraps_like_u32_cursor() {
         let mut session = PTCPSession::new();
+        session.rx = Reassembler::new(u32::MAX - 5);
         let packet = PTCPPacket {
-            sent: u32::MAX - 5,
-            recv: 0,
-            pid: 0,
-            lmid: 0,
-            rmid: 0,
+            header: segment(u32::MAX - 5, 0, 0, &[]).header,
+            wire_len: 12,
             body: PTCPBody::Heartbeat,
         };
 
         session.recv(packet);
 
-        assert_eq!(session.recv, 6);
+        assert_eq!(session.rx.cursor(), 6);
     }
 
     #[test]
@@ -658,11 +973,11 @@ mod tests {
         let packet = session.send(PTCPBody::Heartbeat);
 
         assert!(
-            packet.lmid >= 1234,
+            packet.header.lmid >= 1234,
             "lmid should be based on session elapsed milliseconds"
         );
         assert!(
-            packet.lmid < 2000,
+            packet.header.lmid < 2000,
             "lmid should not be the old packet counter"
         );
     }
