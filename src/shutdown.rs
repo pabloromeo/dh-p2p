@@ -11,6 +11,8 @@ pub enum ShutdownReason {
     RestartPtcpSendStalled,
     /// The device stopped delivering data and left a new client unanswered
     RestartPtcpReceiveStalled,
+    /// The relay keeps losing data and a better one is available
+    RestartBadRelay,
     /// The device ended the session
     RestartPtcpPeerClosed,
 }

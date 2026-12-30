@@ -750,6 +750,9 @@ pub struct HealthCounters {
     /// Bytes received since the session started. Unlike the counters above this is not
     /// reset by the health log.
     pub ptcp_rx_position: AtomicU64,
+    /// Bytes found missing on arrival since the session started, whether or not they were
+    /// recovered. Not reset by the health log either.
+    pub ptcp_missing_total: AtomicU64,
     /// Receive window last advertised by the device.
     pub ptcp_peer_window: AtomicU64,
 }
@@ -878,6 +881,9 @@ pub async fn dh_reader(
                     health.ptcp_gaps.fetch_add(1, Ordering::Relaxed);
                     health
                         .ptcp_gap_missing_bytes
+                        .fetch_add(missing, Ordering::Relaxed);
+                    health
+                        .ptcp_missing_total
                         .fetch_add(missing, Ordering::Relaxed);
                     if let Some(suppressed) = gap_log.allow(now) {
                         warn!(

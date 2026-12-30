@@ -100,6 +100,10 @@ fn restart_delay(
     backoff_secs: &mut u64,
     config: &Config,
 ) -> Duration {
+    // Switches are limited by `RelayHistory`, and the next relay is known to be available.
+    if reason == ShutdownReason::RestartBadRelay {
+        return Duration::ZERO;
+    }
     let healthy_after_secs = if reason.is_transport_loss() {
         config.restart_backoff_loss_reset_after_secs
     } else {
@@ -133,6 +137,7 @@ mod tests {
         assert_eq!(delay(ShutdownReason::RestartPtcpSendRefused, 1800), 0);
         assert_eq!(delay(ShutdownReason::Restart, 15), 1);
         assert_eq!(delay(ShutdownReason::Restart, 15), 2);
+        assert_eq!(delay(ShutdownReason::RestartBadRelay, 40), 0);
         assert_eq!(delay(ShutdownReason::RestartPtcpGap, 120), 4);
         assert_eq!(delay(ShutdownReason::RestartWatchdog, 120), 0);
         assert_eq!(delay(ShutdownReason::Restart, 1), 1);

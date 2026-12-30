@@ -91,7 +91,13 @@ The default is `5 * 2 + 0 = 10` seconds. The 5-second heartbeat cadence is an SD
 
 Devices send UDP packets of up to 1464 bytes and resend lost ones at the same size. If the network in front of the proxy has a smaller MTU (Kubernetes pod networks often use 1450) and a packet arrives marked "don't fragment", it is dropped every time and the session blocks. In Kubernetes, use `hostNetwork: true` so that the proxy gets the node's MTU of 1500.
 
-If a new client gets no answer for 10 seconds and nothing else arrives from the device in that time, the session is restarted. After a restart caused by lost data, the relay that was in use is avoided for 30 minutes if the server offers another one.
+If a new client gets no answer for 10 seconds and nothing else arrives from the device in that time, the session is restarted.
+
+### Bad relays
+
+Dahua chooses the relay, and some lose a large part of the traffic. If more than 10% of the data arrives late or not at all over 30 seconds, the proxy looks for another relay while the current session keeps running, and reconnects only once there is one. Relays that lost data are avoided for an hour. This memory is not kept when the process restarts.
+
+At most 3 such switches are made per hour. If every relay looks bad, the problem is more likely the internet connection of the proxy or the device, and switching would only interrupt the streams.
 
 ### Jitter Buffer
 

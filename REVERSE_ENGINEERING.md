@@ -341,7 +341,19 @@ The following PCAP-derived behaviors have been promoted from local experiment fl
 
 Confirmed from local logs: some `/online/relay` responses return a relay server that never answers `/relay/agent`. Before the fast-timeout change, that dead candidate consumed the full outer 15 second handshake timeout before the process retried and discovered a different relay.
 
-Such a relay now fails at the 10 second limit of the `/relay/agent` request, and the outer server loop restarts the handshake and can discover a different relay candidate.
+If other relay servers are known from earlier sessions, a silent one is given up after 4 seconds and the next is tried. Otherwise it fails at the 10 second limit of the `/relay/agent` request, and the outer server loop restarts the handshake and can discover a different relay candidate.
+
+### Lossy Relay Agents
+
+Confirmed live on 2026-12-30: one relay agent dropped 50 to 70% of all packets, ICMP included, for at least 15 minutes, while other agents dropped none. What was observed about how relays are assigned:
+
+- `/online/relay` returns the same server for a while, from about 30 seconds to several minutes, whatever socket is used and whichever of the main server's addresses is asked. At least three servers were offered.
+- A relay server that is not currently offered still answers `/relay/agent`.
+- One relay server returned the same, lossy agent 14 times in a row. Another returned 6 different agents in 14 requests. Releasing each allocation before asking again made no difference.
+
+So asking again is not enough to get away from a bad agent. The proxy remembers bad agents by IP address, and relay servers it has used, and tries those when the offered one only returns bad agents.
+
+The SDK P2P library has no equivalent: no code was found in it that reacts to packet loss or rejects an agent.
 
 ## Device Auth Findings
 

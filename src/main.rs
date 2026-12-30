@@ -26,6 +26,7 @@ use crate::{
     fdlog::log_fd_snapshot,
     metrics::{InMemoryMetrics, MetricsHandle},
     process::{dh_reader, dh_writer, ClientChannel, HealthCounters, ResetBurstTracker},
+    relay_monitor::watch_relay,
     shutdown::ShutdownReason,
     transport::{handshake::p2p_handshake, ptcp::PTCPEvent, relay_history::RelayHistory},
 };
@@ -38,6 +39,7 @@ mod config;
 mod fdlog;
 mod metrics;
 mod process;
+mod relay_monitor;
 mod shutdown;
 mod supervisor;
 mod transport;
@@ -480,6 +482,17 @@ async fn run_server_once(
         }
     });
 
+    let relay_monitor_handle = relay_lease.as_ref().filter(|_| relay).map(|lease| {
+        tokio::spawn(watch_relay(
+            serial.clone(),
+            lease.agent().to_string(),
+            relays.clone(),
+            health.clone(),
+            shutdown_tx.clone(),
+            shutdown_rx.clone(),
+        ))
+    });
+
     // Periodic health snapshot (info-level)
     let mut health_shutdown = shutdown_rx.clone();
     let health_channels = channels2.clone();
@@ -676,13 +689,16 @@ async fn run_server_once(
     if let Some(handle) = health_handle {
         let _ = handle.await;
     }
+    if let Some(handle) = relay_monitor_handle {
+        let _ = handle.await;
+    }
     probe_state.handshake_ready.store(false, Ordering::Relaxed);
     probe_state.heartbeat_ok.store(false, Ordering::Relaxed);
 
     if let Some(lease) = relay_lease {
         if relay {
             if shutdown_reason.is_transport_loss() {
-                relays.note_failure(lease.relay(), Instant::now());
+                relays.note_failure(lease.agent(), Instant::now());
             }
             lease
                 .release_with_socket(&relay_release_socket, shutdown_reason)

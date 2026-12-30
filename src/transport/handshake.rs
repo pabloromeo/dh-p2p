@@ -24,9 +24,10 @@ const REQUEST_TIMEOUT: time::Duration = time::Duration::from_secs(10);
 const AUTH_RETRY_LIMIT: u8 = 3;
 const SYNC_INITIAL_WAIT: time::Duration = time::Duration::from_millis(250);
 const SYNC_MAX_WAIT: time::Duration = time::Duration::from_secs(1);
-/// How often to ask for a relay that did not fail recently before settling for one that did.
-const MAX_RELAY_REQUESTS: usize = 5;
-const RELAY_REQUEST_INTERVAL: time::Duration = time::Duration::from_millis(200);
+/// How often to ask one relay server for an agent that did not fail recently.
+const AGENT_REQUESTS_PER_SERVER: usize = 2;
+/// Some relay servers never answer. Used while there are others left to try.
+const RELAY_SERVER_TIMEOUT: time::Duration = time::Duration::from_secs(4);
 const SDK_VERSION: &str = "6.7.11";
 const SDK_TS_VERSION: &str = "TS_1.1.4";
 const SDK_TOU_TYPE: &str = "Client/Dmss_Android";
@@ -47,8 +48,12 @@ pub struct RelayLease {
 }
 
 impl RelayLease {
-    pub fn relay(&self) -> &str {
-        &self.relay
+    pub fn agent(&self) -> &str {
+        &self.agent
+    }
+
+    fn release_in_background(self) {
+        tokio::spawn(self.release());
     }
 
     pub async fn release(self) {
@@ -397,7 +402,6 @@ async fn discover_bootstrap(
     socket: &UdpSocket,
     main_server: SocketAddr,
     serial: &str,
-    relays: &RelayHistory,
 ) -> io::Result<(SocketAddr, String)> {
     let get = |path: String, stage: &'static str| async move {
         request(socket, main_server, &path, stage, REQUEST_TIMEOUT, || None).await
@@ -416,31 +420,26 @@ async fn discover_bootstrap(
     );
     let p2psrv = resolve(p2psrv).await?;
 
-    let mut rejected = Vec::new();
-    loop {
-        let relay_res = get("/online/relay".to_string(), "online relay").await?;
-        let relay = response_body_field(&relay_res, "body/Address")?.to_string();
-        info!(
-            "P2P bootstrap resolved relay for serial {}: relay={} (code={}, status={}, body_keys={})",
-            serial,
-            relay,
-            relay_res.code,
-            relay_res.status,
-            body_keys(&relay_res)
-        );
-        let now = Instant::now();
-        if relays.failed_at(&relay, now).is_none() {
-            return Ok((p2psrv, relay));
-        }
-        info!("Relay {} lost data recently, asking for another", relay);
-        rejected.push(relay);
-        if rejected.len() == MAX_RELAY_REQUESTS {
-            let relay = relays.least_bad(rejected, now).unwrap();
-            info!("No better relay offered, using {}", relay);
-            return Ok((p2psrv, relay));
-        }
-        time::sleep(RELAY_REQUEST_INTERVAL).await;
-    }
+    let relay = offered_relay_server(socket, main_server).await?;
+    info!(
+        "P2P bootstrap resolved relay for serial {}: relay={}",
+        serial, relay
+    );
+    Ok((p2psrv, relay))
+}
+
+async fn offered_relay_server(socket: &UdpSocket, main_server: SocketAddr) -> io::Result<String> {
+    let path = "/online/relay";
+    let res = request(
+        socket,
+        main_server,
+        path,
+        "online relay",
+        REQUEST_TIMEOUT,
+        || None,
+    )
+    .await?;
+    Ok(response_body_field(&res, "body/Address")?.to_string())
 }
 
 async fn request_p2p_channel(
@@ -474,40 +473,119 @@ async fn request_p2p_channel(
     res
 }
 
-/// Allocate and start a relay agent. The lease is stored as soon as it exists, so that the
-/// caller can release it whatever happens next.
-async fn setup_relay_agent(
+async fn allocate_agent(
     socket: &UdpSocket,
     relay: &str,
     serial: &str,
-    lease: &mut Option<RelayLease>,
-) -> io::Result<SocketAddr> {
-    let agent_body = xml_body(&[("Dev", serial.to_string())]);
+    limit: time::Duration,
+) -> io::Result<RelayLease> {
+    let body = xml_body(&[("Dev", serial.to_string())]);
     let data = request(
         socket,
         resolve(relay).await?,
         "/relay/agent",
         "relay agent",
-        REQUEST_TIMEOUT,
-        || Some(agent_body.clone()),
+        limit,
+        || Some(body.clone()),
     )
     .await?;
-    let token = response_body_field(&data, "body/Token")?.to_string();
-    let agent = response_body_field(&data, "body/Agent")?.to_string();
+    let lease = RelayLease {
+        token: response_body_field(&data, "body/Token")?.to_string(),
+        relay: relay.to_string(),
+        agent: response_body_field(&data, "body/Agent")?.to_string(),
+    };
     info!(
         "Relay agent allocated: relay={}, agent={}, token_len={}, code={}, status={}, body_keys={}",
-        relay,
-        agent,
-        token.len(),
+        lease.relay,
+        lease.agent,
+        lease.token.len(),
         data.code,
         data.status,
         body_keys(&data)
     );
-    *lease = Some(RelayLease {
-        token: token.clone(),
-        relay: relay.to_string(),
-        agent: agent.clone(),
-    });
+    Ok(lease)
+}
+
+/// Allocate an agent that did not fail recently, from the offered relay server or else from
+/// another known one. Returns whether there was one. If not, `lease` is the agent whose
+/// failure is longest ago.
+///
+/// The lease is stored as soon as it exists, so that the caller can release it whatever
+/// happens next.
+async fn choose_agent(
+    socket: &UdpSocket,
+    offered: &str,
+    serial: &str,
+    relays: &RelayHistory,
+    lease: &mut Option<RelayLease>,
+) -> io::Result<bool> {
+    let servers = relays.servers_from(offered);
+    let mut last_error = None;
+    for (i, server) in servers.iter().enumerate() {
+        let is_last = i + 1 == servers.len() && lease.is_none();
+        let limit = if is_last {
+            REQUEST_TIMEOUT
+        } else {
+            RELAY_SERVER_TIMEOUT
+        };
+        for _ in 0..AGENT_REQUESTS_PER_SERVER {
+            let new = match allocate_agent(socket, server, serial, limit).await {
+                Ok(new) => new,
+                Err(e) => {
+                    warn!("Relay server {} gave no agent: {}", server, e);
+                    relays.forget_server(server);
+                    last_error = Some(e);
+                    break;
+                }
+            };
+            relays.note_server(server);
+            let now = Instant::now();
+            let new_failed_at = relays.failed_at(&new.agent, now);
+            let worse = lease
+                .as_ref()
+                .is_some_and(|best| new_failed_at >= relays.failed_at(&best.agent, now));
+            if new_failed_at.is_some() {
+                info!("Relay {} lost data recently, trying others", new.agent);
+            }
+            let unused = if worse { Some(new) } else { lease.replace(new) };
+            if let Some(unused) = unused {
+                unused.release_in_background();
+            }
+            if new_failed_at.is_none() {
+                return Ok(true);
+            }
+        }
+    }
+    match last_error {
+        Some(e) if lease.is_none() => Err(e),
+        _ => Ok(false),
+    }
+}
+
+/// Whether a reconnect would get a relay that did not fail recently.
+pub async fn better_relay_available(serial: &str, relays: &RelayHistory) -> io::Result<bool> {
+    let socket = UdpSocket::bind("0.0.0.0:0").await?;
+    let offered = offered_relay_server(&socket, resolve(MAIN_SERVER).await?).await?;
+    let mut lease = None;
+    let found = choose_agent(&socket, &offered, serial, relays, &mut lease).await;
+    if let Some(lease) = lease {
+        lease.release_in_background();
+    }
+    found
+}
+
+/// Choose a relay agent and start it.
+async fn setup_relay_agent(
+    socket: &UdpSocket,
+    offered: &str,
+    serial: &str,
+    relays: &RelayHistory,
+    lease: &mut Option<RelayLease>,
+) -> io::Result<SocketAddr> {
+    if !choose_agent(socket, offered, serial, relays, lease).await? {
+        info!("No better relay available, using one that lost data before");
+    }
+    let RelayLease { token, agent, .. } = lease.clone().unwrap();
 
     let agent = resolve(&agent).await?;
     let start_body = xml_body(&[("Client", ":0".to_string()), ("Dev", serial.to_string())]);
@@ -834,7 +912,7 @@ async fn connect_device(
     // Connected so that `local_addr` is the address we are reachable at. The relay socket is
     // not, because its responses come from more than one server.
     socket.connect(main_server).await?;
-    let (p2psrv, relay) = discover_bootstrap(socket, main_server, serial, relays).await?;
+    let (p2psrv, relay) = discover_bootstrap(socket, main_server, serial).await?;
 
     info!("Probing device {}...", serial);
     request(
@@ -851,7 +929,7 @@ async fn connect_device(
     let cid: [u8; 8] = rand::random();
     let (channel, agent) = tokio::join!(
         request_p2p_channel(socket, main_server, serial, &cid),
-        setup_relay_agent(relay_socket, &relay, serial, lease),
+        setup_relay_agent(relay_socket, &relay, serial, relays, lease),
     );
     let (channel, agent) = (channel?, agent?);
 
@@ -1024,12 +1102,19 @@ async fn read_response(socket: &UdpSocket) -> io::Result<(DHResponse, SocketAddr
 #[cfg(test)]
 mod tests {
     use super::{
-        command_tail, format_client_id, open_ptcp, parse_header_line, request, xml_body,
-        DHResponse, CLOCK_OFFSET_SECS, REQUEST_TIMEOUT,
+        choose_agent, command_tail, format_client_id, open_ptcp, parse_header_line, request,
+        xml_body, DHResponse, CLOCK_OFFSET_SECS, REQUEST_TIMEOUT,
     };
     use crate::transport::ptcp::{PTCPBody, PTCPSession};
+    use crate::transport::relay_history::RelayHistory;
     use rand::{rngs::StdRng, Rng, SeedableRng};
-    use std::{io, net::SocketAddr, panic, sync::atomic::Ordering, time::Duration};
+    use std::{
+        io,
+        net::SocketAddr,
+        panic,
+        sync::atomic::Ordering,
+        time::{Duration, Instant},
+    };
     use tokio::net::UdpSocket;
 
     #[test]
@@ -1204,6 +1289,73 @@ mod tests {
         let (res, _) = tokio::join!(get(&client, addr), serve);
         CLOCK_OFFSET_SECS.store(0, Ordering::Relaxed);
         res.unwrap();
+    }
+
+    /// A relay server that hands out these agents in turn, repeating the last one.
+    async fn relay_server(agents: &'static [&'static str]) -> String {
+        let (server, addr) = bind().await;
+        tokio::spawn(async move {
+            let mut agents = agents.iter().peekable();
+            let mut buf = [0u8; 4096];
+            loop {
+                let (n, from) = server.recv_from(&mut buf).await.unwrap();
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let cseq = text.split("CSeq: ").nth(1).unwrap();
+                let cseq = cseq.split('\r').next().unwrap();
+                let agent = agents.peek().unwrap();
+                let body = if text.contains(" /relay/agent ") {
+                    format!("<body><Agent>{agent}</Agent><Token>t</Token></body>")
+                } else {
+                    String::new()
+                };
+                if !body.is_empty() && agents.len() > 1 {
+                    agents.next();
+                }
+                let res = format!("HTTP/1.1 200 OK\r\nCSeq: {cseq}\r\n\r\n{body}");
+                server.send_to(res.as_bytes(), from).await.unwrap();
+            }
+        });
+        addr.to_string()
+    }
+
+    async fn choose(offered: &str, relays: &RelayHistory) -> (bool, String) {
+        let (socket, _) = bind().await;
+        let mut lease = None;
+        let good = choose_agent(&socket, offered, "serial", relays, &mut lease)
+            .await
+            .unwrap();
+        (good, lease.unwrap().agent)
+    }
+
+    #[tokio::test]
+    async fn failed_agents_are_avoided_even_if_their_server_offers_nothing_else() {
+        let stuck = relay_server(&["192.0.2.1:1"]).await;
+        let varied = relay_server(&["192.0.2.2:1", "192.0.2.3:1"]).await;
+        let relays = RelayHistory::default();
+        let t0 = Instant::now();
+
+        assert_eq!(choose(&varied, &relays).await, (true, "192.0.2.2:1".into()));
+        assert_eq!(choose(&stuck, &relays).await, (true, "192.0.2.1:1".into()));
+
+        relays.note_failure("192.0.2.1:9", t0);
+        assert_eq!(choose(&stuck, &relays).await, (true, "192.0.2.3:1".into()));
+
+        // Nothing good is left, so the oldest failure is used.
+        relays.note_failure("192.0.2.3:9", t0 + Duration::from_millis(1));
+        assert_eq!(
+            choose(&varied, &relays).await,
+            (false, "192.0.2.1:1".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_silent_relay_server_is_replaced_by_a_known_one() {
+        let (_silent, silent) = bind().await;
+        let working = relay_server(&["192.0.2.2:1"]).await;
+        let relays = RelayHistory::default();
+        relays.note_server(&working);
+        let chosen = choose(&silent.to_string(), &relays).await;
+        assert_eq!(chosen, (true, "192.0.2.2:1".into()));
     }
 
     #[tokio::test]
