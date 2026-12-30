@@ -2,7 +2,7 @@
 #
 # Multi-stage image that builds the Rust binary and ships a slim runtime.
 # Runtime flags are passed directly to the app (see `ENTRYPOINT`).
-FROM rust:1.82-bullseye AS builder
+FROM rust:1.82-bookworm AS builder
 
 WORKDIR /app
 
@@ -15,7 +15,7 @@ RUN cargo fetch --locked
 COPY src ./src
 RUN cargo build --release --locked
 
-FROM debian:bullseye-slim AS runtime
+FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates tini \
