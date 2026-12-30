@@ -133,6 +133,8 @@ You can also use the `RUST_LOG` environment variable for fine-grained control:
 RUST_LOG=trace ./dh-p2p YOUR_SERIAL
 ```
 
+Single gaps in the received data are only logged at DEBUG level, because most are packets that arrive out of order. The health log counts them (`ptcp_gaps`, `ptcp_reordered`, `ptcp_retransmits_received`). Heavy loss and gaps that are never filled are logged as warnings.
+
 ## Python implementation
 
 The Python implementation of DH-P2P is a simple and straightforward approach. It is used for drafting and testing purposes due to its quick and easy-to-write nature. Additionally, the implementation is more linear and follows a top-down execution flow, making it easier to understand. Python, being a popular programming language, further contributes to its accessibility and familiarity among developers.

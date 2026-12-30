@@ -24,7 +24,7 @@ static NEXT_REALM_FORWARDER_ID: AtomicU64 = AtomicU64::new(1);
 const PTCP_CURSOR_WRAP_LOG_WINDOW: u32 = 64 * 1024 * 1024;
 /// A client that accepts no data for this long is disconnected.
 const CLIENT_STALL_TIMEOUT: Duration = Duration::from_secs(5);
-const WARN_INTERVAL: Duration = Duration::from_secs(10);
+const LOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Lets one message through per interval and counts the ones it held back.
 #[derive(Default)]
@@ -38,7 +38,7 @@ impl LogLimiter {
     fn allow(&mut self, now: Instant) -> Option<u64> {
         if self
             .last
-            .is_some_and(|t| now.saturating_duration_since(t) < WARN_INTERVAL)
+            .is_some_and(|t| now.saturating_duration_since(t) < LOG_INTERVAL)
         {
             self.suppressed += 1;
             return None;
@@ -888,7 +888,9 @@ pub async fn dh_reader(
                         .ptcp_missing_total
                         .fetch_add(missing, Ordering::Relaxed);
                     if let Some(suppressed) = gap_log.allow(now) {
-                        warn!(
+                        // Mostly reordering that fixes itself. Real loss is reported by the relay
+                        // monitor, and a gap that is never filled restarts the session.
+                        debug!(
                             "PTCP gap: {} bytes missing before seq={}, holding later data and requesting a resend (suppressed={})",
                             missing, seq, suppressed
                         );
