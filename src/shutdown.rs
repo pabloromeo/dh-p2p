@@ -9,6 +9,8 @@ pub enum ShutdownReason {
     RestartPtcpGap,
     /// The device stopped acknowledging outbound data
     RestartPtcpSendStalled,
+    /// The device stopped delivering data and left a new client unanswered
+    RestartPtcpReceiveStalled,
     /// The device ended the session
     RestartPtcpPeerClosed,
 }
@@ -22,7 +24,9 @@ impl ShutdownReason {
     pub fn is_transport_loss(self) -> bool {
         matches!(
             self,
-            ShutdownReason::RestartPtcpGap | ShutdownReason::RestartPtcpSendStalled
+            ShutdownReason::RestartPtcpGap
+                | ShutdownReason::RestartPtcpSendStalled
+                | ShutdownReason::RestartPtcpReceiveStalled
         )
     }
 

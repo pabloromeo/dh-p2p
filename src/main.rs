@@ -27,7 +27,7 @@ use crate::{
     metrics::{InMemoryMetrics, MetricsHandle},
     process::{dh_reader, dh_writer, ClientChannel, HealthCounters, ResetBurstTracker},
     shutdown::ShutdownReason,
-    transport::{handshake::p2p_handshake, ptcp::PTCPEvent},
+    transport::{handshake::p2p_handshake, ptcp::PTCPEvent, relay_history::RelayHistory},
 };
 
 const REALM_ID_ALLOCATION_MAX_ATTEMPTS: usize = 64;
@@ -215,6 +215,7 @@ async fn main() {
         _ => panic!("Invalid port specification"),
     };
 
+    let relays = Arc::new(RelayHistory::default());
     supervisor::run_loop(
         bind_address.to_string(),
         bind_port,
@@ -235,6 +236,7 @@ async fn main() {
          shutdown_tx,
          shutdown_rx| {
             let probe_state = probe_state.clone();
+            let relays = relays.clone();
             async move {
                 run_server_once(
                     bind_address,
@@ -248,6 +250,7 @@ async fn main() {
                     shutdown_tx,
                     shutdown_rx,
                     probe_state,
+                    relays,
                 )
                 .await
             }
@@ -272,6 +275,7 @@ async fn run_server_once(
     shutdown_tx_external: Arc<watch::Sender<ShutdownReason>>,
     shutdown_rx_external: watch::Receiver<ShutdownReason>,
     probe_state: ProbeState,
+    relays: Arc<RelayHistory>,
 ) -> ShutdownReason {
     probe_state.handshake_ready.store(false, Ordering::Relaxed);
     probe_state.heartbeat_ok.store(false, Ordering::Relaxed);
@@ -291,7 +295,7 @@ async fn run_server_once(
 
     let handshake = tokio::time::timeout(
         Duration::from_secs(config.handshake_timeout_secs),
-        p2p_handshake(socket, serial.clone(), relay),
+        p2p_handshake(socket, serial.clone(), relay, &relays),
     )
     .await;
 
@@ -604,6 +608,7 @@ async fn run_server_once(
             channels2.clone(),
             conn_channels2.clone(),
             shutdown_rx.clone(),
+            shutdown_tx.clone(),
         ),
         AcceptLimits::new(config.max_pending_realm_setups),
     );
@@ -677,6 +682,9 @@ async fn run_server_once(
 
     if let Some(lease) = relay_lease {
         if relay {
+            if shutdown_reason.is_transport_loss() {
+                relays.note_failure(lease.relay(), Instant::now());
+            }
             lease
                 .release_with_socket(&relay_release_socket, shutdown_reason)
                 .await;

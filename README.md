@@ -87,6 +87,12 @@ heartbeat_interval_secs * heartbeat_missed_limit + heartbeat_timeout_grace_secs
 
 The default is `5 * 2 + 0 = 10` seconds. The 5-second heartbeat cadence is an SDK proxy-channel keepalive experiment based on the native `CProxyChannelClient` long-time task, while the 10-second watchdog keeps the existing low-loss fallback for silent relay stalls. If an active PTCP heartbeat, bind, payload, or ACK send returns `ECONNREFUSED`, the proxy requests an immediate restart instead of waiting for the watchdog. For Kubernetes deployments, keep these values explicit in the manifest so watchdog behavior is obvious during operations.
 
+### Packet size and blocked sessions
+
+Devices send UDP packets of up to 1464 bytes and resend lost ones at the same size. If the network in front of the proxy has a smaller MTU (Kubernetes pod networks often use 1450) and a packet arrives marked "don't fragment", it is dropped every time and the session blocks. In Kubernetes, use `hostNetwork: true` so that the proxy gets the node's MTU of 1500.
+
+If a new client gets no answer for 10 seconds and nothing else arrives from the device in that time, the session is restarted. After a restart caused by lost data, the relay that was in use is avoided for 30 minutes if the server offers another one.
+
 ### Jitter Buffer
 
 Lost and reordered packets are always handled by the PTCP layer: data after a gap is held, the device is asked to resend what is missing, and the session is restarted if a gap is not filled within 5 seconds. The optional jitter buffer (`-b`) runs after that and only smooths delivery, by delaying data for the specified duration (in milliseconds).

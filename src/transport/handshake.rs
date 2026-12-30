@@ -13,6 +13,7 @@ use tokio::{net::UdpSocket, time};
 use xml::reader::{EventReader, XmlEvent};
 
 use super::ptcp::{PTCPBody, PTCPPacket, PTCPSession, PTCP};
+use super::relay_history::RelayHistory;
 use crate::shutdown::ShutdownReason;
 
 static MAIN_SERVER: &str = "www.easy4ipcloud.com:8800";
@@ -22,6 +23,9 @@ const RELAY_SETUP_INITIAL_WAIT: time::Duration = time::Duration::from_millis(500
 const RELAY_CHANNEL_INITIAL_WAIT: time::Duration = time::Duration::from_secs(2);
 const RELAY_SETUP_TOTAL_TIMEOUT: time::Duration = time::Duration::from_secs(10);
 const RELAY_AUTH_RETRY_LIMIT: u8 = 3;
+/// How often to ask for a relay that did not fail recently before settling for one that did.
+const MAX_RELAY_REQUESTS: usize = 5;
+const RELAY_REQUEST_INTERVAL: time::Duration = time::Duration::from_millis(200);
 const SDK_VERSION: &str = "6.7.11";
 const SDK_TS_VERSION: &str = "TS_1.1.4";
 const SDK_TOU_TYPE: &str = "Client/Dmss_Android";
@@ -38,6 +42,10 @@ pub struct RelayLease {
 }
 
 impl RelayLease {
+    pub fn relay(&self) -> &str {
+        &self.relay
+    }
+
     pub async fn release(self) {
         if let Err(e) = release_relay_session(&self.token, &self.relay).await {
             warn!(
@@ -360,6 +368,7 @@ async fn discover_bootstrap(
     socket: &UdpSocket,
     serial: &str,
     cseq: &mut u32,
+    relays: &RelayHistory,
 ) -> io::Result<(String, String)> {
     socket.dh_request("/probe/p2psrv", None, cseq).await?;
     socket.dh_read().await?;
@@ -378,19 +387,32 @@ async fn discover_bootstrap(
         body_keys(&p2psrv_res)
     );
 
-    let relay_res =
-        sdk_relay_request(socket, None, "/online/relay", None, cseq, "online relay").await?;
-    let relay = response_body_field(&relay_res, "body/Address")?.to_string();
-    info!(
-        "P2P bootstrap resolved relay for serial {}: relay={} (code={}, status={}, body_keys={})",
-        serial,
-        relay,
-        relay_res.code,
-        relay_res.status,
-        body_keys(&relay_res)
-    );
-
-    Ok((p2psrv, relay))
+    let mut rejected = Vec::new();
+    loop {
+        let relay_res =
+            sdk_relay_request(socket, None, "/online/relay", None, cseq, "online relay").await?;
+        let relay = response_body_field(&relay_res, "body/Address")?.to_string();
+        info!(
+            "P2P bootstrap resolved relay for serial {}: relay={} (code={}, status={}, body_keys={})",
+            serial,
+            relay,
+            relay_res.code,
+            relay_res.status,
+            body_keys(&relay_res)
+        );
+        let now = Instant::now();
+        if relays.failed_at(&relay, now).is_none() {
+            return Ok((p2psrv, relay));
+        }
+        info!("Relay {} lost data recently, asking for another", relay);
+        rejected.push(relay);
+        if rejected.len() == MAX_RELAY_REQUESTS {
+            let relay = relays.least_bad(rejected, now).unwrap();
+            info!("No better relay offered, using {}", relay);
+            return Ok((p2psrv, relay));
+        }
+        time::sleep(RELAY_REQUEST_INTERVAL).await;
+    }
 }
 
 async fn probe_device(socket2: &UdpSocket, serial: &str, cseq: &mut u32) -> io::Result<()> {
@@ -861,6 +883,7 @@ pub async fn p2p_handshake(
     socket: UdpSocket,
     serial: String,
     relay_mode: bool,
+    relays: &RelayHistory,
 ) -> io::Result<(UdpSocket, PTCPSession, Option<RelayLease>)> {
     let mut cseq = 0;
     let start = Instant::now();
@@ -870,7 +893,7 @@ pub async fn p2p_handshake(
         serial, relay_mode
     );
     socket.connect(MAIN_SERVER).await?;
-    let (p2psrv, relay) = discover_bootstrap(&socket, &serial, &mut cseq).await?;
+    let (p2psrv, relay) = discover_bootstrap(&socket, &serial, &mut cseq, relays).await?;
 
     info!("Probing device {}...", serial);
     let socket2 = UdpSocket::bind("0.0.0.0:0").await?;

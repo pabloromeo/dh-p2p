@@ -556,6 +556,14 @@ Confirmed against a real device in relay mode (December 2026), by dropping and r
 - The device obeys the advertised window. At 1000 bytes the throughput fell from about 87 to 18 KB/s and the video was corrupted. At 0 all video stopped, but the device kept answering, so the inactivity watchdog did not fire.
 - Outbound bind and RTSP messages that are lost stay lost unless we resend them. A lost bind left the client waiting until its 10s setup timeout.
 
+Packet size:
+
+- The segment size is the sender's configured MTU minus 52 (`adjustMTU`; IP, UDP and PTCP headers). The SDK default is 1280 (`PROXY_SESSION_MTU`), but the test device sends up to 1464. Segments keep their size when resent.
+- The receiver cannot ask for less: `applyOption` logs that the MSS option of the handshake is not supported.
+- Confirmed by dropping packets over 1450 bytes below the proxy: the ACK never advances, no gap is seen because nothing later arrives, and further binds go unanswered.
+- Confirmed in a k3s cluster with a pod MTU of 1450: UDP packets over 1450 bytes reach a pod if they may be fragmented and never if DF is set.
+- Likely: some relays forward with DF set. Sessions through them blocked in that cluster but not from a host with an MTU of 1500.
+
 Message types (low nibble of the first body byte): `0` data, `1` bind, `2` status, `3` keepalive, `4` channel closed, `7`-`0xb` pause/resume for link switching. The SDK client ignores type `5`. When a local client is slow the SDK stops reading the channel instead of dropping data; this project disconnects that client so that the others keep flowing.
 
 Open: SDK sequence comparisons in the sender are not wrap-safe, so device behaviour past 4 GiB in one session is unknown.

@@ -2,7 +2,7 @@ use log::{info, warn};
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -29,6 +29,7 @@ pub(crate) struct AcceptDeps {
     channels: Arc<Mutex<HashMap<u32, ClientChannel>>>,
     conn_channels: Arc<Mutex<HashMap<u32, oneshot::Sender<bool>>>>,
     shutdown_rx: watch::Receiver<ShutdownReason>,
+    shutdown_tx: Arc<watch::Sender<ShutdownReason>>,
 }
 
 impl AcceptDeps {
@@ -41,6 +42,7 @@ impl AcceptDeps {
         channels: Arc<Mutex<HashMap<u32, ClientChannel>>>,
         conn_channels: Arc<Mutex<HashMap<u32, oneshot::Sender<bool>>>>,
         shutdown_rx: watch::Receiver<ShutdownReason>,
+        shutdown_tx: Arc<watch::Sender<ShutdownReason>>,
     ) -> Self {
         Self {
             config,
@@ -51,6 +53,7 @@ impl AcceptDeps {
             channels,
             conn_channels,
             shutdown_rx,
+            shutdown_tx,
         }
     }
 }
@@ -162,6 +165,7 @@ async fn handle_accepted_client(
         log_fd_snapshot("after accept", chans.len(), conns.len());
     }
 
+    let position_before = deps.health.ptcp_rx_position.load(Ordering::Relaxed);
     if deps.dh_tx.send(PTCPEvent::Connect(realm_id)).await.is_err() {
         warn!("Failed to enqueue connect event for realm {:08x}", realm_id);
         deps.channels.lock().unwrap().remove(&realm_id);
@@ -209,6 +213,16 @@ async fn handle_accepted_client(
             );
             deps.metrics.inc_counter("realm_ready_timeout");
             cleanup_pending_realm_setup(&deps, realm_id).await;
+            // The device answers in the same ordered stream that carries everything else. If
+            // that stream did not move at all, it is blocked (for example because the path
+            // drops one packet every time it is resent) and no client can be served. Nothing
+            // arrives after the blockage, so this never shows up as a gap.
+            if deps.health.ptcp_rx_position.load(Ordering::Relaxed) == position_before {
+                warn!("Nothing received from the device while waiting, restarting the session");
+                let _ = deps
+                    .shutdown_tx
+                    .send(ShutdownReason::RestartPtcpReceiveStalled);
+            }
             return;
         }
     }
@@ -315,6 +329,7 @@ mod tests {
         channels: Arc<Mutex<HashMap<u32, ClientChannel>>>,
         conn_channels: Arc<Mutex<HashMap<u32, oneshot::Sender<bool>>>>,
         shutdown_rx: watch::Receiver<ShutdownReason>,
+        shutdown_tx: Arc<watch::Sender<ShutdownReason>>,
     ) -> AcceptPipeline {
         let deps = AcceptDeps::new(
             cfg.clone(),
@@ -325,6 +340,7 @@ mod tests {
             channels,
             conn_channels,
             shutdown_rx,
+            shutdown_tx,
         );
         let limits = AcceptLimits::new(cfg.max_pending_realm_setups);
         AcceptPipeline::new(deps, limits)
@@ -351,7 +367,7 @@ mod tests {
         let (dh_tx, mut dh_rx) = mpsc::channel::<PTCPEvent>(8);
         let channels = Arc::new(Mutex::new(HashMap::<u32, ClientChannel>::new()));
         let conn_channels = Arc::new(Mutex::new(HashMap::<u32, oneshot::Sender<bool>>::new()));
-        let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownReason::Stop);
+        let (shutdown_tx, shutdown_rx) = watch::channel(ShutdownReason::Stop);
         let pipeline = make_test_pipeline(
             cfg.clone(),
             metrics.clone(),
@@ -361,6 +377,7 @@ mod tests {
             channels,
             conn_channels,
             shutdown_rx,
+            Arc::new(shutdown_tx),
         );
 
         let (accepted1, addr1, hold1) = make_accepted_client().await;
@@ -398,7 +415,7 @@ mod tests {
         let (dh_tx, mut dh_rx) = mpsc::channel::<PTCPEvent>(8);
         let channels = Arc::new(Mutex::new(HashMap::<u32, ClientChannel>::new()));
         let conn_channels = Arc::new(Mutex::new(HashMap::<u32, oneshot::Sender<bool>>::new()));
-        let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownReason::Stop);
+        let (shutdown_tx, shutdown_rx) = watch::channel(ShutdownReason::Stop);
         let pipeline = make_test_pipeline(
             cfg.clone(),
             metrics.clone(),
@@ -408,6 +425,7 @@ mod tests {
             channels,
             conn_channels,
             shutdown_rx,
+            Arc::new(shutdown_tx),
         );
 
         let (accepted1, addr1, hold1) = make_accepted_client().await;
@@ -456,7 +474,7 @@ mod tests {
         let (dh_tx, mut dh_rx) = mpsc::channel::<PTCPEvent>(8);
         let channels = Arc::new(Mutex::new(HashMap::<u32, ClientChannel>::new()));
         let conn_channels = Arc::new(Mutex::new(HashMap::<u32, oneshot::Sender<bool>>::new()));
-        let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownReason::Stop);
+        let (shutdown_tx, shutdown_rx) = watch::channel(ShutdownReason::Stop);
 
         let existing_channel = ClientChannel::new();
         channels
@@ -478,6 +496,7 @@ mod tests {
             channels.clone(),
             conn_channels.clone(),
             shutdown_rx,
+            Arc::new(shutdown_tx),
         );
         let (accepted, addr, client_side) = make_accepted_client().await;
         let _hold_stream = client_side;
@@ -513,7 +532,7 @@ mod tests {
         let (dh_tx, mut dh_rx) = mpsc::channel::<PTCPEvent>(8);
         let channels = Arc::new(Mutex::new(HashMap::<u32, ClientChannel>::new()));
         let conn_channels = Arc::new(Mutex::new(HashMap::<u32, oneshot::Sender<bool>>::new()));
-        let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownReason::Stop);
+        let (shutdown_tx, shutdown_rx) = watch::channel(ShutdownReason::Stop);
         let deps = AcceptDeps::new(
             cfg,
             metrics,
@@ -523,6 +542,7 @@ mod tests {
             channels.clone(),
             conn_channels.clone(),
             shutdown_rx,
+            Arc::new(shutdown_tx),
         );
         let (accepted, addr, client_side) = make_accepted_client().await;
         let _hold_stream = client_side;
@@ -558,7 +578,7 @@ mod tests {
         let (dh_tx, mut dh_rx) = mpsc::channel::<PTCPEvent>(8);
         let channels = Arc::new(Mutex::new(HashMap::<u32, ClientChannel>::new()));
         let conn_channels = Arc::new(Mutex::new(HashMap::<u32, oneshot::Sender<bool>>::new()));
-        let (_shutdown_tx, shutdown_rx) = watch::channel(ShutdownReason::Stop);
+        let (shutdown_tx, shutdown_rx) = watch::channel(ShutdownReason::Stop);
         let deps = AcceptDeps::new(
             cfg,
             metrics,
@@ -568,6 +588,7 @@ mod tests {
             channels.clone(),
             conn_channels.clone(),
             shutdown_rx,
+            Arc::new(shutdown_tx),
         );
         let (accepted, addr, client_side) = make_accepted_client().await;
         let _hold_stream = client_side;
@@ -591,6 +612,52 @@ mod tests {
         assert!(
             conn_channels.lock().unwrap().is_empty(),
             "failed realm waiter should be removed"
+        );
+    }
+
+    /// Runs one client into the ready timeout and returns the resulting shutdown reason.
+    async fn reason_after_ready_timeout(received_meanwhile: u64) -> ShutdownReason {
+        let mut cfg = Config::default();
+        cfg.realm_ready_timeout_secs = 1;
+        let health = Arc::new(HealthCounters::default());
+        health.ptcp_rx_position.store(1383, Ordering::Relaxed);
+        let (dh_tx, mut dh_rx) = mpsc::channel::<PTCPEvent>(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(ShutdownReason::Stop);
+        let deps = AcceptDeps::new(
+            Arc::new(cfg),
+            Arc::new(InMemoryMetrics::default()),
+            dh_tx,
+            health.clone(),
+            Arc::new(ResetBurstTracker::new(Duration::from_secs(60), 20)),
+            Arc::new(Mutex::new(HashMap::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            shutdown_rx.clone(),
+            Arc::new(shutdown_tx),
+        );
+        let (accepted, addr, _client_side) = make_accepted_client().await;
+        let setup = tokio::spawn(handle_accepted_client(accepted, addr, 0x1234, deps));
+        assert!(matches!(
+            dh_rx.recv().await,
+            Some(PTCPEvent::Connect(0x1234))
+        ));
+        health
+            .ptcp_rx_position
+            .fetch_add(received_meanwhile, Ordering::Relaxed);
+        setup.await.unwrap();
+        let reason = *shutdown_rx.borrow();
+        reason
+    }
+
+    #[tokio::test]
+    async fn ready_timeout_restarts_the_session_only_if_nothing_was_received() {
+        assert_eq!(
+            reason_after_ready_timeout(0).await,
+            ShutdownReason::RestartPtcpReceiveStalled
+        );
+        assert_eq!(
+            reason_after_ready_timeout(1).await,
+            ShutdownReason::Stop,
+            "one unanswered client must not disturb the others"
         );
     }
 }
