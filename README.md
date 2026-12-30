@@ -95,7 +95,7 @@ If a new client gets no answer for 10 seconds and nothing else arrives from the 
 
 ### Bad relays
 
-Dahua chooses the relay, and some lose a large part of the traffic. If more than 10% of the data arrives late or not at all over 30 seconds, the proxy looks for another relay while the current session keeps running, and reconnects only once there is one. Relays that lost data are avoided for an hour. This memory is not kept when the process restarts.
+Dahua chooses the relay, and some lose a large part of the traffic. If more than 10% of the data has to be sent again over 30 seconds (data that only arrives out of order does not count), the proxy looks for another relay while the current session keeps running, and reconnects only once there is one. Relays that lost data are avoided for an hour. This memory is not kept when the process restarts.
 
 At most 3 such switches are made per hour. If every relay looks bad, the problem is more likely the internet connection of the proxy or the device, and switching would only interrupt the streams.
 

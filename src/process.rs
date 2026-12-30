@@ -753,6 +753,8 @@ pub struct HealthCounters {
     /// Bytes found missing on arrival since the session started, whether or not they were
     /// recovered. Not reset by the health log either.
     pub ptcp_missing_total: AtomicU64,
+    /// The part of `ptcp_missing_total` that was only delivered out of order.
+    pub ptcp_reordered_bytes_total: AtomicU64,
     /// Receive window last advertised by the device.
     pub ptcp_peer_window: AtomicU64,
 }
@@ -898,6 +900,11 @@ pub async fn dh_reader(
                 health
                     .ptcp_reordered
                     .fetch_add(inbound.reordered.into(), Ordering::Relaxed);
+                if inbound.reordered {
+                    health
+                        .ptcp_reordered_bytes_total
+                        .fetch_add(body_len as u64, Ordering::Relaxed);
+                }
                 health
                     .ptcp_retransmits_sent
                     .fetch_add(inbound.resent, Ordering::Relaxed);

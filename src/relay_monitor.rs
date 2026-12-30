@@ -17,30 +17,42 @@ use crate::{
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 const WINDOW_SAMPLES: usize = 6;
-/// Healthy relays stay below 1%, and the bad ones seen so far lost about half.
+/// Healthy relays stay below 4%, and the bad ones seen so far lost about half.
 const BAD_LOSS_PERCENT: u64 = 10;
 /// More than one receive window (64 KiB), so that a single burst is not enough.
-const MIN_MISSING_BYTES: u64 = 100_000;
+const MIN_LOST_BYTES: u64 = 100_000;
 const SEARCH_INTERVAL: Duration = Duration::from_secs(15);
 
-/// Loss over the last `WINDOW_SAMPLES` intervals, from running totals.
+/// Running totals of a session, in bytes.
+#[derive(Clone, Copy, Default)]
+struct Totals {
+    received: u64,
+    /// Not there yet when later data arrived.
+    missing: u64,
+    /// Missing, but only because the network changed the order. Some relays do this to more
+    /// than 10% of the packets without losing any, which does not affect the video.
+    reordered: u64,
+}
+
+/// Loss over the last `WINDOW_SAMPLES` intervals.
 #[derive(Default)]
 struct LossWindow {
-    totals: VecDeque<(u64, u64)>,
+    totals: VecDeque<Totals>,
 }
 
 impl LossWindow {
     /// Add the current totals. Returns the loss in percent if it is too high.
-    fn add(&mut self, received: u64, missing: u64) -> Option<u64> {
-        self.totals.push_back((received, missing));
+    fn add(&mut self, new: Totals) -> Option<u64> {
+        self.totals.push_back(new);
         if self.totals.len() <= WINDOW_SAMPLES {
             return None;
         }
-        let (old_received, old_missing) = self.totals.pop_front().unwrap();
-        let (received, missing) = (received - old_received, missing - old_missing);
-        // Missing data is received later, so it is normally part of `received` as well.
-        let percent = (missing * 100 / received.max(1)).min(100);
-        (missing >= MIN_MISSING_BYTES && percent >= BAD_LOSS_PERCENT).then_some(percent)
+        let old = self.totals.pop_front().unwrap();
+        let received = new.received - old.received;
+        let lost = (new.missing - old.missing).saturating_sub(new.reordered - old.reordered);
+        // Lost data is resent, so it is normally part of `received` as well.
+        let percent = (lost * 100 / received.max(1)).min(100);
+        (lost >= MIN_LOST_BYTES && percent >= BAD_LOSS_PERCENT).then_some(percent)
     }
 }
 
@@ -77,10 +89,11 @@ async fn wait_for_better_relay(
 
     loop {
         interval.tick().await;
-        let Some(loss) = window.add(
-            health.ptcp_rx_position.load(Ordering::Relaxed),
-            health.ptcp_missing_total.load(Ordering::Relaxed),
-        ) else {
+        let Some(loss) = window.add(Totals {
+            received: health.ptcp_rx_position.load(Ordering::Relaxed),
+            missing: health.ptcp_missing_total.load(Ordering::Relaxed),
+            reordered: health.ptcp_reordered_bytes_total.load(Ordering::Relaxed),
+        }) else {
             continue;
         };
         let now = Instant::now();
@@ -118,19 +131,35 @@ async fn wait_for_better_relay(
 mod tests {
     use super::*;
 
+    fn totals(i: u64, received: u64, missing: u64, reordered: u64) -> Totals {
+        Totals {
+            received: i * received,
+            missing: i * missing,
+            reordered: i * reordered,
+        }
+    }
+
     /// Feed the same traffic per interval and return the first loss reported.
-    fn loss_of(received: u64, missing: u64) -> Option<u64> {
+    fn loss_of(received: u64, missing: u64, reordered: u64) -> Option<u64> {
         let mut window = LossWindow::default();
-        (0..20).find_map(|i| window.add(i * received, i * missing))
+        (0..20).find_map(|i| window.add(totals(i, received, missing, reordered)))
     }
 
     #[test]
     fn only_heavy_loss_is_reported() {
         // Per 5s, from production logs: the bad relay, and the worst minute of a good one.
-        assert_eq!(loss_of(200_000, 113_000), Some(56));
-        assert_eq!(loss_of(1_580_000, 5_100), None);
-        assert_eq!(loss_of(1_000, 900), None);
-        assert_eq!(loss_of(0, 0), None);
+        assert_eq!(loss_of(200_000, 113_000, 0), Some(56));
+        assert_eq!(loss_of(1_620_000, 60_000, 1_000), None);
+        assert_eq!(loss_of(1_000, 900, 0), None);
+        assert_eq!(loss_of(0, 0, 0), None);
+    }
+
+    #[test]
+    fn reordering_is_not_loss() {
+        // Per 5s, from a relay in production that reordered 12% of the packets.
+        assert_eq!(loss_of(1_630_000, 250_000, 275_000), None);
+        assert_eq!(loss_of(1_630_000, 250_000, 230_000), None);
+        assert_eq!(loss_of(200_000, 113_000, 13_000), Some(50));
     }
 
     #[test]
@@ -138,7 +167,11 @@ mod tests {
         let mut window = LossWindow::default();
         for i in 0..20 {
             let missing = if i < 8 { 0 } else { 64 * 1024 };
-            assert_eq!(window.add(i * 20_000, missing), None);
+            let new = Totals {
+                missing,
+                ..totals(i, 20_000, 0, 0)
+            };
+            assert_eq!(window.add(new), None);
         }
     }
 
@@ -146,8 +179,8 @@ mod tests {
     fn a_full_window_is_needed() {
         let mut window = LossWindow::default();
         for i in 0..WINDOW_SAMPLES as u64 {
-            assert_eq!(window.add(i * 200_000, i * 100_000), None);
+            assert_eq!(window.add(totals(i, 200_000, 100_000, 0)), None);
         }
-        assert_eq!(window.add(1_200_000, 600_000), Some(50));
+        assert_eq!(window.add(totals(6, 200_000, 100_000, 0)), Some(50));
     }
 }
